@@ -44,3 +44,7 @@ node_modules
 
 # Local scratchpad for ambient-lab file-watch bridge
 scratchpad.md
+
+# Desktop mascot build & verification artifacts
+desktop/glyph-mascot-v1/dist/
+desktop/glyph-mascot-v1/verify-out/

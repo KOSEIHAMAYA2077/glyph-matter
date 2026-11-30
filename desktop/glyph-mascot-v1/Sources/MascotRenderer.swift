@@ -1,0 +1,535 @@
+import AppKit
+import MetalKit
+import CoreText
+import ImageIO
+import UniformTypeIdentifiers
+import simd
+
+enum MascotVisualStyle: Int, CaseIterable {
+    case smokeAccent = 0
+    case designAhWhiteRim = 1
+    case glyphsOnly = 2
+
+    var label: String {
+        switch self {
+        case .smokeAccent: return "墨シルエット＋色縁"
+        case .designAhWhiteRim: return "デザインあ・白縁"
+        case .glyphsOnly: return "文字のみ（透明）"
+        }
+    }
+}
+
+struct MascotGlyphInstance {
+    var atlasRect: SIMD4<Float>
+    var ink: SIMD4<Float>
+    var material: SIMD4<Float>
+    var source: SIMD4<Float>
+    var identity: SIMD4<UInt32>
+}
+
+struct MascotUniforms {
+    var viewProjection: simd_float4x4
+    var rotation: simd_float4x4
+    var body: SIMD4<Float>
+    var params: SIMD4<Float>
+    var mode: SIMD4<UInt32>
+    var wordSeeds: SIMD4<Float> = .zero
+    var wordTime1: SIMD4<Float> = .zero
+    var wordTime2: SIMD4<Float> = .zero
+    var wordTime3: SIMD4<Float> = .zero
+    var wordTime4: SIMD4<Float> = .zero
+    var previousWordSeeds: SIMD4<Float> = .zero
+    var previousWordTime1: SIMD4<Float> = .zero
+    var previousWordTime2: SIMD4<Float> = .zero
+    var previousWordTime3: SIMD4<Float> = .zero
+    var previousWordTime4: SIMD4<Float> = .zero
+    var styleParams: SIMD4<Float> = [0, 0, 28, 18]
+    var accentColor: SIMD4<Float> = [0.22, 0.88, 1.0, 1.0]
+}
+
+final class MascotAtlas {
+    static let cell = 64, columns = 32
+    let device: MTLDevice
+    var ids: [String: Int] = [:]
+    var rows = 1
+    var texture: MTLTexture!
+    var bitmap: [UInt8] = []
+
+    init(device: MTLDevice) { self.device = device }
+
+    func update(_ glyphs: [MetalGlyph]) throws {
+        for glyph in glyphs where ids[glyph.text] == nil {
+            guard ids.count < MetalMatter.maximumKinds else { throw MetalLabError.atlasFull }
+            ids[glyph.text] = ids.count
+        }
+        rows = 1
+        while rows * Self.columns < max(1, ids.count) { rows *= 2 }
+        let width = Self.columns * Self.cell, height = rows * Self.cell
+        bitmap = [UInt8](repeating: 0, count: width * height * 4)
+        try bitmap.withUnsafeMutableBytes { bytes in
+            guard let context = CGContext(
+                data: bytes.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) else { throw MetalLabError.bufferFailure }
+            context.setAllowsAntialiasing(true)
+            context.setShouldAntialias(true)
+            let font = CTFontCreateWithName("HiraginoSans-W6" as CFString, 42, nil)
+            for (text, index) in ids {
+                let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
+                let line = CTLineCreateWithAttributedString(string)
+                let bounds = CTLineGetBoundsWithOptions(line, [.useGlyphPathBounds])
+                let fit = min(1, 52 / max(1, max(bounds.width, bounds.height)))
+                context.saveGState()
+                context.translateBy(
+                    x: CGFloat(index % Self.columns * Self.cell) + 32,
+                    y: CGFloat(height - (index / Self.columns * Self.cell)) - 32
+                )
+                context.scaleBy(x: fit, y: fit)
+                context.textMatrix = .identity
+                context.textPosition = CGPoint(x: -bounds.midX, y: -bounds.midY)
+                CTLineDraw(line, context)
+                context.restoreGState()
+            }
+        }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = [.shaderRead]
+        guard let nextTexture = device.makeTexture(descriptor: descriptor) else { throw MetalLabError.bufferFailure }
+        bitmap.withUnsafeBytes { bytes in
+            nextTexture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: bytes.baseAddress!, bytesPerRow: width * 4)
+        }
+        texture = nextTexture
+    }
+
+    func rectangle(_ text: String) -> SIMD4<Float> {
+        let id = ids[text]!
+        return [
+            Float(id % Self.columns) / Float(Self.columns),
+            Float(id / Self.columns) / Float(rows),
+            1 / Float(Self.columns),
+            1 / Float(rows),
+        ]
+    }
+}
+
+final class MascotRenderer: NSObject, MTKViewDelegate {
+    static let gridCols = 28
+    static let gridRows = 18
+
+    let device: MTLDevice
+    let queue: MTLCommandQueue
+    let library: MTLLibrary
+    let silhouettePipeline: MTLRenderPipelineState
+    let glyphPipeline: MTLRenderPipelineState
+    let depthWriteState: MTLDepthStencilState
+    let depthReadState: MTLDepthStencilState
+    let atlas: MascotAtlas
+    weak var view: MTKView?
+    var matter: MetalMatter
+    var instanceBuffer: MTLBuffer!
+    var partBuffer: MTLBuffer!
+    var partCount: Int = 1
+    var displayed: [MetalGlyph] = []
+    var previousShape: MetalShape
+    var switchedAt = -100.0
+    var paused = false
+    var hidden = false
+    var style: MascotVisualStyle = .smokeAccent
+    var accentInk: MetalInk = .cyan
+    var pokeBoost: Float = 0
+    var lastTick: Double?
+    var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 1.05
+    var renderedScale: Float = 1
+    var renderedFormation: Float = 0
+    var renderedDistance: Float = 4.2
+    var renderedSeedFocus: Float = 1
+    var errorCount = 0
+    var onFrame: (() -> Void)?
+    private let creatureBank = MetalCreatureUniformBank()
+
+    init(view: MTKView?, matter: MetalMatter, shaderURL: URL) throws {
+        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else {
+            throw MetalLabError.unavailableDevice
+        }
+        let options = MTLCompileOptions()
+        options.fastMathEnabled = false
+        let library = try device.makeLibrary(source: String(contentsOf: shaderURL, encoding: .utf8), options: options)
+
+        let silDesc = MTLRenderPipelineDescriptor()
+        silDesc.vertexFunction = library.makeFunction(name: "silhouetteVertex")
+        silDesc.fragmentFunction = library.makeFunction(name: "silhouetteFragment")
+        silDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        silDesc.colorAttachments[0].isBlendingEnabled = true
+        silDesc.colorAttachments[0].rgbBlendOperation = .add
+        silDesc.colorAttachments[0].alphaBlendOperation = .add
+        silDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        silDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        silDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        silDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        silDesc.depthAttachmentPixelFormat = .depth32Float
+        self.silhouettePipeline = try device.makeRenderPipelineState(descriptor: silDesc)
+
+        let glyphDesc = MTLRenderPipelineDescriptor()
+        glyphDesc.vertexFunction = library.makeFunction(name: "glyphVertex")
+        glyphDesc.fragmentFunction = library.makeFunction(name: "glyphFragment")
+        glyphDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        glyphDesc.colorAttachments[0].isBlendingEnabled = true
+        glyphDesc.colorAttachments[0].rgbBlendOperation = .add
+        glyphDesc.colorAttachments[0].alphaBlendOperation = .add
+        glyphDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        glyphDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        glyphDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        glyphDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        glyphDesc.depthAttachmentPixelFormat = .depth32Float
+        self.glyphPipeline = try device.makeRenderPipelineState(descriptor: glyphDesc)
+
+        let dwDesc = MTLDepthStencilDescriptor()
+        dwDesc.depthCompareFunction = .lessEqual
+        dwDesc.isDepthWriteEnabled = true
+        guard let dw = device.makeDepthStencilState(descriptor: dwDesc) else { throw MetalLabError.bufferFailure }
+        self.depthWriteState = dw
+
+        let drDesc = MTLDepthStencilDescriptor()
+        drDesc.depthCompareFunction = .lessEqual
+        drDesc.isDepthWriteEnabled = false
+        guard let dr = device.makeDepthStencilState(descriptor: drDesc) else { throw MetalLabError.bufferFailure }
+        self.depthReadState = dr
+
+        self.device = device
+        self.queue = queue
+        self.library = library
+        self.view = view
+        self.matter = matter
+        self.previousShape = matter.state.shape
+        self.atlas = MascotAtlas(device: device)
+        super.init()
+
+        if let view {
+            view.device = device
+            view.wantsLayer = true
+            view.layer?.isOpaque = false
+            view.colorPixelFormat = .bgra8Unorm
+            view.depthStencilPixelFormat = .depth32Float
+            view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            view.clearDepth = 1.0
+            view.sampleCount = 1
+            view.preferredFramesPerSecond = 24
+            view.autoResizeDrawable = false
+            view.enableSetNeedsDisplay = false
+            view.isPaused = true
+            view.delegate = self
+        }
+
+        try rebuild()
+        rebuildPartBuffer()
+        renderedScale = currentGrowth()
+        renderedFormation = formation()
+        renderedSeedFocus = exp(-Float(max(0, displayed.count - 1)) / 18)
+        renderedDistance = currentDistance(width: Float(view?.bounds.width ?? 400), height: Float(view?.bounds.height ?? 400))
+        resize()
+    }
+
+    static func uniqueParts(for shape: MetalShape) -> [UInt32] {
+        switch shape {
+        case .sword: return [0, 7, 9]
+        case .jellyfish: return [0, 24, 25, 26, 27, 28, 29, 30, 31]
+        case .butterfly: return [0, 2, 3]
+        case .tree: return [0, 1, 2, 9]
+        case .saturn: return [0, 6]
+        case .fish: return [0, 45, 58]
+        case .bird: return [0, 16, 24, 28, 29, 58]
+        case .snake: return [0, 58]
+        default: return [0]
+        }
+    }
+
+    func rebuildPartBuffer() {
+        let parts = Self.uniqueParts(for: matter.state.shape)
+        partCount = parts.count
+        partBuffer = parts.withUnsafeBytes { bytes in
+            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+        }
+    }
+
+    func resize() {
+        guard let view else { return }
+        let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        view.drawableSize = CGSize(
+            width: max(1, (view.bounds.width * scale).rounded()),
+            height: max(1, (view.bounds.height * scale).rounded())
+        )
+        if paused && !hidden { view.draw() }
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func rebuild() throws {
+        displayed = matter.displayed()
+        try atlas.update(displayed)
+        let viewH = Float(max(1, view?.bounds.height ?? 340))
+        let projectionScale = viewH / (2 * tan(Float.pi * 43 / 360))
+        let distance = renderedDistance
+        let scale = renderedScale
+        let birthSize = 20 * 64 / 42 * distance / projectionScale
+        let instances = displayed.map { glyph -> MascotGlyphInstance in
+            let material = metalMaterial(glyph.id, matter.state.seed)
+            let rgb = (glyph.ink ?? accentInk).rgb
+            let phase = glyph.id == 0 ? 0 : metalUnit(UInt32(truncatingIfNeeded: glyph.id) &* 2_654_435_761 &+ matter.state.seed) * 2 * .pi
+            let isContour: UInt32 = (glyph.id > 0 && (metalHash(UInt32(glyph.id) &* 2_654_435_761) % 100) < 28) ? 1 : 0
+            return MascotGlyphInstance(
+                atlasRect: atlas.rectangle(glyph.text),
+                ink: [rgb.x, rgb.y, rgb.z, glyph.ink == nil ? 0 : 1],
+                material: [material.x, material.y, Float(glyph.born), phase],
+                source: [0, -1.9 / scale, 0, birthSize],
+                identity: [UInt32(glyph.id), glyph.intakeSeed, UInt32(glyph.inputIndex), isContour]
+            )
+        }
+        guard let next = instances.withUnsafeBytes({ bytes in
+            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+        }) else { throw MetalLabError.bufferFailure }
+        instanceBuffer = next
+    }
+
+    func changeShape(_ shape: MetalShape) {
+        guard shape != matter.state.shape else { return }
+        previousShape = matter.state.shape
+        switchedAt = matter.state.time
+        matter.state.shape = shape
+        rebuildPartBuffer()
+        if paused && !hidden { view?.draw() }
+    }
+
+    func poke() {
+        pokeBoost = 1.0
+        if paused && !hidden { view?.draw() }
+    }
+
+    func setStyle(_ style: MascotVisualStyle) {
+        self.style = style
+        if paused && !hidden { view?.draw() }
+    }
+
+    func setPaused(_ pause: Bool) {
+        paused = pause
+        updateScheduling()
+    }
+
+    func setHidden(_ hide: Bool) {
+        hidden = hide
+        updateScheduling()
+        if hide { view?.releaseDrawables() }
+    }
+
+    func updateScheduling() {
+        lastTick = nil
+        view?.isPaused = paused || hidden
+    }
+
+    private func currentGrowth() -> Float { 1 + 0.22 * log2(1 + Float(max(0, displayed.count - 1)) / 64) }
+    private func formation() -> Float { 1 - exp(-sqrt(Float(max(0, displayed.count - 1)) / 30)) }
+
+    private func currentDistance(width: Float, height: Float) -> Float {
+        let scale = currentGrowth()
+        let fit = max(1, 0.93 / max(0.1, width / max(1, height)))
+        let mobiusFit: Float = matter.state.shape == .mobius ? 1 + 0.2 * renderedFormation : 1
+        let original = (3.8 + (scale - 1) * 4.1 + 0.7 * renderedFormation) * fit * mobiusFit
+        return max(original, minimumFramingDistance(scale: scale, formation: renderedFormation, width: width, height: height)) * zoom
+    }
+
+    private func minimumFramingDistance(scale: Float, formation: Float, width: Float, height: Float) -> Float {
+        MetalCameraFraming.minimumDistance(
+            count: displayed.count, scale: scale, formation: formation, seedFocus: renderedSeedFocus,
+            width: max(1, width), height: max(1, height),
+            shape: matter.state.shape, previous: previousShape, sinceSwitch: Float(matter.state.time - switchedAt)
+        )
+    }
+
+    private func buildUniforms(width: Float, height: Float) -> (MascotUniforms, MetalCreatureUniforms) {
+        let t = Float(matter.state.time)
+        let n = displayed.count
+        let scale = renderedScale
+        let distance = renderedDistance
+        let angleX = turnX + 0.08 * sin(t * 0.045)
+        let angleY = turnY + t * 0.032
+        let rx = simd_float4x4(columns: ([1,0,0,0],[0,cos(angleX),sin(angleX),0],[0,-sin(angleX),cos(angleX),0],[0,0,0,1]))
+        let ry = simd_float4x4(columns: ([cos(angleY),0,-sin(angleY),0],[0,1,0,0],[sin(angleY),0,cos(angleY),0],[0,0,0,1]))
+        let rotation = rx * ry
+        let aspect = max(0.1, width / max(1, height))
+        let f = 1 / tan(Float.pi * 43 / 360)
+        let near: Float = 0.1
+        let far = MetalCameraFraming.farDistance(
+            distance: distance, count: n, scale: scale, formation: renderedFormation,
+            seedFocus: renderedSeedFocus, height: max(1, height),
+            shape: matter.state.shape, previous: previousShape, sinceSwitch: Float(matter.state.time - switchedAt)
+        )
+        let projection = simd_float4x4(columns: ([f/aspect,0,0,0],[0,f,0,0],[0,0,far/(near-far),-1],[0,0,near*far/(near-far),0]))
+        var translation = matrix_identity_float4x4
+        translation.columns.3.z = -distance
+        let density = min(1, max(0, (log2(Float(max(1, n))) - 4) / 5))
+        let alignment = 0.98 * density * density * (3 - 2 * density)
+        let baseSize = max(0.068, 0.148 / pow(max(1, Float(n) / 80), 0.10))
+        let projectionScale = max(1, height) / (2 * tan(Float.pi * 43 / 360))
+        let size = baseSize + (104 * distance / projectionScale / scale - baseSize) * renderedSeedFocus
+        let word = metalWordPhases(time: matter.state.time, seed: matter.state.seed)
+        let previousWord = metalWordPhases(time: switchedAt, seed: matter.state.seed)
+        let acc = accentInk.rgb
+        let uniforms = MascotUniforms(
+            viewProjection: projection * translation,
+            rotation: rotation,
+            body: [t, scale, renderedFormation, size],
+            params: [distance, alignment, Float(switchedAt), 20 * 64 / 42 * distance / projectionScale],
+            mode: [UInt32(matter.state.shape.rawValue), UInt32(previousShape.rawValue), UInt32(n), matter.state.seed],
+            wordSeeds: word.a, wordTime1: word.b, wordTime2: word.c, wordTime3: word.d, wordTime4: word.e,
+            previousWordSeeds: previousWord.a, previousWordTime1: previousWord.b, previousWordTime2: previousWord.c, previousWordTime3: previousWord.d, previousWordTime4: previousWord.e,
+            styleParams: [Float(style.rawValue), pokeBoost, Float(Self.gridCols), Float(Self.gridRows)],
+            accentColor: [acc.x, acc.y, acc.z, 1]
+        )
+        let rigUniforms = creatureBank.uniforms(
+            shape: matter.state.shape, previous: previousShape,
+            time: matter.state.time, switchedAt: switchedAt, seed: matter.state.seed
+        )
+        return (uniforms, rigUniforms)
+    }
+
+    private func encodePasses(into pass: MTLRenderPassDescriptor, width: Float, height: Float, command: MTLCommandBuffer) {
+        var (uniforms, rigUniforms) = buildUniforms(width: width, height: height)
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        encoder.label = "Mascot 2-Pass Silhouette & Glyphs"
+        encoder.setCullMode(.none)
+
+        if style != .glyphsOnly, let partBuffer, partCount > 0 {
+            encoder.setRenderPipelineState(silhouettePipeline)
+            encoder.setDepthStencilState(depthWriteState)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+            encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
+            encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.gridCols * Self.gridRows * 6, instanceCount: partCount)
+        }
+
+        encoder.setRenderPipelineState(glyphPipeline)
+        encoder.setDepthStencilState(depthReadState)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+        encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
+        encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
+        encoder.setFragmentTexture(atlas.texture, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: displayed.count)
+        encoder.endEncoding()
+    }
+
+    func draw(in view: MTKView) {
+        guard !hidden else { return }
+        let start = ProcessInfo.processInfo.systemUptime
+        var dt = 0.0
+        if !paused {
+            if let previous = lastTick {
+                dt = min(0.5, max(0, start - previous))
+                matter.state.time += dt
+            }
+            lastTick = start
+        }
+        let easing = Float(1 - exp(-dt * 3.5))
+        renderedScale += (currentGrowth() - renderedScale) * easing
+        renderedFormation += (formation() - renderedFormation) * easing
+        renderedSeedFocus += (exp(-Float(max(0, displayed.count - 1)) / 18) - renderedSeedFocus) * easing
+        pokeBoost *= Float(exp(-dt * 3.8))
+        if pokeBoost < 0.005 { pokeBoost = 0 }
+
+        let bw = Float(max(1, view.bounds.width))
+        let bh = Float(max(1, view.bounds.height))
+        if paused {
+            renderedDistance = currentDistance(width: bw, height: bh)
+        } else {
+            renderedDistance += (currentDistance(width: bw, height: bh) - renderedDistance) * easing
+        }
+        renderedDistance = max(renderedDistance, minimumFramingDistance(scale: renderedScale, formation: renderedFormation, width: bw, height: bh) * zoom)
+
+        let age = matter.state.time - (matter.state.batches.last?.at ?? -100)
+        let preferred = (age < 3.8 || pokeBoost > 0.05) ? 30 : 20
+        if view.preferredFramesPerSecond != preferred { view.preferredFramesPerSecond = preferred }
+
+        guard let command = queue.makeCommandBuffer(),
+              let pass = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable else { return }
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].loadAction = .clear
+        pass.depthAttachment.clearDepth = 1.0
+        pass.depthAttachment.loadAction = .clear
+        encodePasses(into: pass, width: bw, height: bh, command: command)
+        command.present(drawable)
+        command.addCompletedHandler { [weak self] completed in
+            if completed.status == .error { DispatchQueue.main.async { self?.errorCount += 1 } }
+        }
+        command.commit()
+        onFrame?()
+    }
+
+    /// Render a real Metal offscreen PNG (with optional light/dark backing composite) for visual proof.
+    func renderOffscreenPNG(to url: URL, width: Int = 640, height: Int = 640, backdropRGB: (CGFloat, CGFloat, CGFloat)? = nil) throws {
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        colorDesc.storageMode = .shared
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+        depthDesc.storageMode = .private
+        depthDesc.usage = [.renderTarget]
+        guard let colorTex = device.makeTexture(descriptor: colorDesc),
+              let depthTex = device.makeTexture(descriptor: depthDesc),
+              let command = queue.makeCommandBuffer() else { throw MetalLabError.bufferFailure }
+
+        renderedScale = currentGrowth()
+        renderedFormation = formation()
+        renderedSeedFocus = exp(-Float(max(0, displayed.count - 1)) / 18)
+        renderedDistance = currentDistance(width: Float(width), height: Float(height))
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = colorTex
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.depthAttachment.texture = depthTex
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1.0
+
+        encodePasses(into: pass, width: Float(width), height: Float(height), command: command)
+        command.commit()
+        command.waitUntilCompleted()
+        if command.status == .error { throw MetalLabError.bufferFailure }
+
+        var raw = [UInt8](repeating: 0, count: width * height * 4)
+        colorTex.getBytes(&raw, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let provider = CGDataProvider(data: Data(raw) as CFData),
+              let fgImage = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: cs, bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo), provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
+            throw MetalLabError.bufferFailure
+        }
+
+        let finalImage: CGImage
+        if let bg = backdropRGB {
+            guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                throw MetalLabError.bufferFailure
+            }
+            ctx.setFillColor(red: bg.0, green: bg.1, blue: bg.2, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(fgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let composed = ctx.makeImage() else { throw MetalLabError.bufferFailure }
+            finalImage = composed
+        } else {
+            finalImage = fgImage
+        }
+
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+            throw MetalLabError.bufferFailure
+        }
+        CGImageDestinationAddImage(dest, finalImage, nil)
+        guard CGImageDestinationFinalize(dest) else { throw MetalLabError.bufferFailure }
+    }
+}
