@@ -29,6 +29,26 @@ enum MascotTestRunner {
         assertTrue(MascotRenderer.uniqueParts(for: .jellyfish).count == 9, "jellyfish has 1 bell + 8 tentacles")
         assertTrue(MascotRenderer.uniqueParts(for: .butterfly).count == 3, "butterfly has 1 body + 2 wings")
 
+        // 4. GlobalEnterBridge safety & delta extraction
+        assertTrue(isSecureAXElement(role: "AXSecureTextField", subrole: nil), "secure role blocked")
+        assertTrue(isSecureAXElement(role: "AXTextField", subrole: "AXSecureTextField"), "secure subrole blocked")
+        assertTrue(!isSecureAXElement(role: "AXTextArea", subrole: nil), "normal text area allowed")
+        assertTrue(isExcludedAppBundle("com.1password.1password"), "1password excluded")
+        assertTrue(isExcludedAppBundle("org.glyphmatter.mascot.v1"), "self excluded")
+        assertTrue(!isExcludedAppBundle("com.apple.Notes"), "Notes allowed")
+
+        let chatSubmit = extractEnterText(baseline: "", cachedBefore: "クラゲが海を漂う", nowVal: "クラゲが海を漂う", afterVal: "")
+        assertTrue(chatSubmit.emit == "クラゲが海を漂う" && chatSubmit.nextBaseline == "", "chat clear emits submitted message")
+
+        let preCleared = extractEnterText(baseline: "", cachedBefore: "夜空の花火", nowVal: "", afterVal: "")
+        assertTrue(preCleared.emit == "夜空の花火", "pre-cleared submit uses cached text")
+
+        let editorNewline = extractEnterText(baseline: "一行目", cachedBefore: "一行目\n二行目の鳥", nowVal: "一行目\n二行目の鳥", afterVal: "一行目\n二行目の鳥\n")
+        assertTrue(editorNewline.emit == "二行目の鳥", "multiline newline emits newly added line")
+
+        let unchanged = extractEnterText(baseline: "既存の文章", cachedBefore: "既存の文章", nowVal: "既存の文章", afterVal: "既存の文章")
+        assertTrue(unchanged.emit == "", "unchanged focus does not emit pre-existing text")
+
         print("Mascot Swift unit tests passed!")
     }
 }

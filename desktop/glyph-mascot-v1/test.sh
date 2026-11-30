@@ -9,13 +9,14 @@ APP_BIN="$SCRIPT_DIR/dist/GlyphMatterMascot.app/Contents/MacOS/GlyphMatterMascot
 mkdir -p "$VERIFY_DIR"
 
 /usr/bin/xcrun --sdk macosx swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
-  -framework AppKit -framework Metal -framework MetalKit -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers \
+  -framework AppKit -framework Metal -framework MetalKit -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework ApplicationServices \
   "$SCRIPT_DIR/Sources/Matter.swift" \
   "$SCRIPT_DIR/Sources/SurfaceReference.swift" \
   "$SCRIPT_DIR/Sources/WordSurfaceReference.swift" \
   "$SCRIPT_DIR/Sources/CreatureRigReference.swift" \
   "$SCRIPT_DIR/Sources/CameraFraming.swift" \
   "$SCRIPT_DIR/Sources/AmbientWatcher.swift" \
+  "$SCRIPT_DIR/Sources/GlobalEnterBridge.swift" \
   "$SCRIPT_DIR/Sources/MascotRenderer.swift" \
   "$SCRIPT_DIR/Tests/MascotTests.swift" \
   -o "$TEST_BIN"

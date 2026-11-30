@@ -86,6 +86,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var renderer: MascotRenderer!
     var association = AmbientAssociationEngine(initialShape: .jellyfish, initialInk: .cyan)
     var watcher: FileDeltaWatcher?
+    var enterBridge = GlobalEnterBridge()
+    var enterSyncEnabled = false
     var watchEnabled = true
     var clickThrough = false
     var currentSize: CGFloat = 340
@@ -322,6 +324,23 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         w.start()
         watcher = w
+
+        enterBridge.onSubmit = { [weak self] text, appName in
+            guard let self, self.enterSyncEnabled else { return }
+            self.ingestText(text, sourceLabel: appName)
+        }
+        enterBridge.onTrustChanged = { [weak self] trusted in
+            guard let self else { return }
+            self.enterSyncEnabled = trusted && self.enterBridge.isMonitoring
+            if trusted {
+                self.flashStatus("他アプリEnter連動 ON")
+            }
+            self.refreshStatusMenu()
+        }
+        if GlobalEnterBridge.isTrusted() {
+            enterSyncEnabled = enterBridge.start()
+            refreshStatusMenu()
+        }
     }
 
     private func setupMenuBar() {
@@ -389,6 +408,21 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         watchItem.target = self
         watchItem.state = watchEnabled ? .on : .off
         menu.addItem(watchItem)
+
+        let trusted = GlobalEnterBridge.isTrusted()
+        let enterTitle = trusted
+            ? "他アプリのEnter連動"
+            : "他アプリのEnter連動 (要アクセシビリティ許可)"
+        let enterItem = NSMenuItem(title: enterTitle, action: #selector(toggleGlobalEnter), keyEquivalent: "")
+        enterItem.target = self
+        enterItem.state = (trusted && enterSyncEnabled) ? .on : .off
+        menu.addItem(enterItem)
+
+        if !trusted {
+            let permItem = NSMenuItem(title: "アクセシビリティ設定を開く…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+            permItem.target = self
+            menu.addItem(permItem)
+        }
 
         let pauseTitle = (renderer?.paused == true) ? "動かす" : "止める"
         let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePause), keyEquivalent: "")
@@ -482,7 +516,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         try? renderer.rebuild()
         renderer.poke()
         if res.added > 0 {
-            let tag = sourceLabel == "scratchpad" ? "連動" : "追加"
+            let tag = sourceLabel == "scratchpad" ? "連動" : (sourceLabel == "input" ? "追加" : sourceLabel)
             flashStatus("\(tag): \(renderer.matter.state.shape.label)")
         }
         refreshStatusMenu()
@@ -536,6 +570,31 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         watchEnabled.toggle()
         flashStatus(watchEnabled ? "自動連動 ON" : "自動連動 OFF")
         refreshStatusMenu()
+    }
+
+    @objc private func toggleGlobalEnter() {
+        if !GlobalEnterBridge.isTrusted() {
+            enterSyncEnabled = false
+            _ = enterBridge.start()
+            GlobalEnterBridge.requestPermissionAndOpenSettings()
+            flashStatus("アクセシビリティ許可待ち…")
+            refreshStatusMenu()
+            return
+        }
+        if enterSyncEnabled {
+            enterSyncEnabled = false
+            enterBridge.stop()
+            flashStatus("Enter連動 OFF")
+        } else {
+            enterSyncEnabled = enterBridge.start()
+            flashStatus(enterSyncEnabled ? "Enter連動 ON" : "開始失敗")
+        }
+        refreshStatusMenu()
+    }
+
+    @objc private func openAccessibilitySettings() {
+        GlobalEnterBridge.requestPermissionAndOpenSettings()
+        flashStatus("アクセシビリティ設定を開きました")
     }
 
     @objc private func togglePause() {
