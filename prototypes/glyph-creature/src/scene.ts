@@ -71,6 +71,14 @@ class Atlas {
   }
 }
 
+export interface CustomSurfaceProvider {
+  beginFrame(time: number, dt: number): void;
+  sample(id: number, index: number, time: number, seed: number, outPos: Vec3, outX: Vec3, outY: Vec3): number | void;
+  isClosed(): boolean;
+  fitExtent(): number;
+  useRimEnhance?(): boolean;
+}
+
 export type SceneOptions = { pixelRatio?: number; antialias?: boolean; preserveDrawingBuffer?: boolean; maxDrawnGlyphs?: number; dynamicAtlas?: boolean };
 
 export class GlyphScene {
@@ -91,6 +99,7 @@ export class GlyphScene {
   sources: Float32Array;
   birthSizes: Float32Array;
   frames: Float32Array;
+  featureWeights: Float32Array;
   frameScratch = createSurfaceFrame();
   frameMatrix = new THREE.Matrix4();
   frameRotation = new THREE.Quaternion();
@@ -118,6 +127,7 @@ export class GlyphScene {
   // leaves this null, so its existing surfaces and creature rigs remain intact.
   skeleton: SkeletonSpec | null = null;
   program: CompiledProgram | null = null;
+  customSurface: CustomSurfaceProvider | null = null;
 
   constructor(readonly host: HTMLElement, readonly matter: Matter, readonly options: SceneOptions = {}) {
     // Matter retains the complete history. Only the renderer's sampled instances
@@ -135,6 +145,7 @@ export class GlyphScene {
     this.sources = new Float32Array(this.capacity * 3);
     this.birthSizes = new Float32Array(this.capacity);
     this.frames = new Float32Array(this.capacity * 4);
+    this.featureWeights = new Float32Array(this.capacity);
     this.renderer = new THREE.WebGLRenderer({ antialias: options.antialias ?? true, preserveDrawingBuffer: options.preserveDrawingBuffer ?? true });
     this.renderer.setPixelRatio(options.pixelRatio ?? Math.min(window.devicePixelRatio, 2));
     this.renderer.setClearColor(0x000000, 1);
@@ -153,20 +164,22 @@ export class GlyphScene {
     this.geometry.setAttribute('inkColor', new THREE.InstancedBufferAttribute(this.inks, 4));
     this.geometry.setAttribute('birthSize', new THREE.InstancedBufferAttribute(this.birthSizes, 1));
     this.geometry.setAttribute('surfaceRotation', new THREE.InstancedBufferAttribute(this.frames, 4).setUsage(THREE.DynamicDrawUsage));
+    this.geometry.setAttribute('featureWeight', new THREE.InstancedBufferAttribute(this.featureWeights, 1).setUsage(THREE.DynamicDrawUsage));
     this.material = new THREE.ShaderMaterial({
       transparent: true, depthWrite: false, depthTest: false, side: THREE.DoubleSide, forceSinglePass: true,
       uniforms: {
         atlas: { value: this.atlas.texture }, time: { value: 0 }, glyphSize: { value: 0.09 },
         distance: { value: 6.3 }, scale: { value: 1 }, testYaw: { value: 0 }, testPose: { value: false },
         alignment: { value: 0 }, closedSurface: { value: 0 }, atlasRows: { value: this.atlas.rows },
+        rimEnhance: { value: 0 },
       },
       vertexShader: `
         attribute vec2 atlasOffset;
         attribute vec3 center;
-        attribute float bornAt, phase, birthSize;
+        attribute float bornAt, phase, birthSize, featureWeight;
         attribute vec4 inkColor;
         attribute vec4 surfaceRotation;
-        uniform float time, glyphSize, distance, scale, testYaw, alignment, closedSurface, atlasRows;
+        uniform float time, glyphSize, distance, scale, testYaw, alignment, closedSurface, atlasRows, rimEnhance;
         uniform bool testPose;
         varying vec2 atlasUV;
         varying float freshness;
@@ -191,8 +204,20 @@ export class GlyphScene {
           vec3 onSurface = materialPlane + 2.0 * cross(surfaceRotation.xyz,
             cross(surfaceRotation.xyz, materialPlane) + surfaceRotation.w * materialPlane);
           q = mix(q, onSurface, testPose ? 0.0 : alignment);
+          vec3 outward = vec3(0.0, 0.0, 1.0);
+          outward += 2.0 * cross(surfaceRotation.xyz,
+            cross(surfaceRotation.xyz, outward) + surfaceRotation.w * outward);
+          vec3 viewNormal = normalize(normalMatrix * outward);
+          vec3 viewCenter = (modelViewMatrix * vec4(center, 1.0)).xyz;
+          float facing = dot(viewNormal, normalize(-viewCenter));
+          float rim = pow(1.0 - clamp(abs(facing), 0.0, 1.0), 1.65);
           float settled = smoothstep(0.0, 3.8, time - bornAt);
-          vec4 mv = modelViewMatrix * vec4(center, 1.0) + mix(vec4(position.xy * birthSize, 0.0, 0.0), modelViewMatrix * vec4(q, 0.0), settled);
+          float tilt = testPose ? 0.0 : clamp(0.68 * rim + 0.35 * featureWeight, 0.0, 0.85) * rimEnhance * settled * alignment;
+          float rimScale = 1.0 + (0.18 * rim + 0.14 * featureWeight) * rimEnhance;
+          vec4 surfaceOffset = modelViewMatrix * vec4(q * rimScale, 0.0);
+          vec4 billboardOffset = vec4(position.xy * (glyphSize * scale * pulse * rimScale), 0.0, 0.0);
+          vec4 finalOffset = mix(surfaceOffset, billboardOffset, tilt);
+          vec4 mv = modelViewMatrix * vec4(center, 1.0) + mix(vec4(position.xy * birthSize, 0.0, 0.0), finalOffset, settled);
           gl_Position = projectionMatrix * mv;
           // Interpolate the same reference UV as the fixed atlas, then convert
           // to the current texture height in the fragment shader. Varying the
@@ -203,15 +228,15 @@ export class GlyphScene {
           light = 0.30 + 0.70 * clamp((distance + 1.6 * scale + mv.z) / (3.2 * scale), 0.0, 1.0);
           // Closed bodies show the material on their near side. Do not show the
           // reversed back hemisphere through it; open strips remain two-sided.
-          vec3 outward = vec3(0.0, 0.0, 1.0);
-          outward += 2.0 * cross(surfaceRotation.xyz,
-            cross(surfaceRotation.xyz, outward) + surfaceRotation.w * outward);
-          vec3 viewNormal = normalize(normalMatrix * outward);
-          vec3 viewCenter = (modelViewMatrix * vec4(center, 1.0)).xyz;
-          float facing = dot(viewNormal, normalize(-viewCenter));
           float nearSide = smoothstep(-0.08, 0.18, facing);
           float coating = testPose ? 0.0 : closedSurface * smoothstep(0.3, 0.96, alignment) * settled;
           light *= mix(1.0, nearSide, coating);
+          if (rimEnhance > 0.5) {
+            float backAtten = mix(0.15, 1.0, smoothstep(-0.35, 0.08, facing));
+            float contourBoost = 0.68 + 0.42 * rim + 0.24 * featureWeight;
+            light = clamp(light * backAtten * contourBoost, 0.0, 1.15);
+            glyphColor = mix(glyphColor, vec3(1.0), clamp(0.32 * rim + 0.18 * featureWeight, 0.0, 0.5) * settled);
+          }
         }
       `,
       fragmentShader: `
@@ -291,11 +316,19 @@ export class GlyphScene {
         (1 - (screen.y - rect.top) / this.height * 2) * this.distance / projectionScale * this.height / 2, 0,
       ).applyMatrix4(inverse).toArray() as Vec3 : [0, -1.9 / this.scale, 0];
       this.sources.set(source, i * 3);
-      const target = this.program
-        ? programSurface(this.program, glyph.id, this.matter.time, this.matter.seed, this.movedPoint)
-        : this.skeleton
-        ? skeletonSurface(this.skeleton, glyph.id, this.matter.time, this.matter.seed, this.movedPoint)
-        : composedPosition(this.matter.spec, glyph.id, this.matter.time, this.matter.seed, motion);
+      let target: Vec3;
+      if (this.customSurface) {
+        const fw = this.customSurface.sample(glyph.id, i, this.matter.time, this.matter.seed, this.movedPoint, this.frameScratch.x, this.frameScratch.y);
+        this.featureWeights[i] = typeof fw === 'number' ? fw : 0;
+        target = this.movedPoint;
+      } else {
+        this.featureWeights[i] = 0;
+        target = this.program
+          ? programSurface(this.program, glyph.id, this.matter.time, this.matter.seed, this.movedPoint)
+          : this.skeleton
+          ? skeletonSurface(this.skeleton, glyph.id, this.matter.time, this.matter.seed, this.movedPoint)
+          : composedPosition(this.matter.spec, glyph.id, this.matter.time, this.matter.seed, motion);
+      }
       this.origins.set(target, i * 3); this.morphTargets.set(target, i * 3);
     }
     this.count = next.length;
@@ -344,6 +377,14 @@ export class GlyphScene {
     return true;
   }
 
+  setCustomSurface(provider: CustomSurfaceProvider | null, triggerMorph = true) {
+    this.customSurface = provider;
+    if (triggerMorph) {
+      this.origins.set(this.morphTargets);
+      this.switchedAt = this.matter.time;
+    }
+  }
+
   reset() {
     this.atlas.clear(); this.count = 0; this.switchedAt = -100;
     this.testYaw = null;
@@ -354,6 +395,7 @@ export class GlyphScene {
 
   render(dt: number) {
     const t = this.matter.time;
+    this.customSurface?.beginFrame(t, dt);
     const motion = prepareMotion(this.matter.spec.motion ?? 'calm', t, this.motionScratch);
     const targetScale = growth(this.count);
     const lerp = dt === 0 ? 0 : 1 - Math.exp(-dt * 3.5);
@@ -365,24 +407,33 @@ export class GlyphScene {
     const aspectFit = Math.max(1, 0.93 / this.camera.aspect);
     // Fit the largest breath once; following its current scale would cancel the visible motion.
     const motionFit = 1 + (MOTION_EXTENT[motion.kind] - 1) * this.formation;
-    const formFit = 1 + (this.program ? .16 : this.matter.spec.shape === 'jellyfish' ? .32
+    const formFit = 1 + (this.customSurface ? this.customSurface.fitExtent() : this.program ? .16 : this.matter.spec.shape === 'jellyfish' ? .32
       : (isWordSurface(this.matter.spec.shape) || isExpandedSurface(this.matter.spec.shape)) ? .25
       : this.matter.spec.shape === 'mobius' ? .2 : this.matter.spec.shape === 'fireworks' ? .1 : 0) * this.formation;
     const targetDistance = (cameraDistance(this.count) + .7 * this.formation + (this.matter.spec.count > 1 ? 1.8 : 0)) * this.zoom * aspectFit * motionFit * formFit;
     this.distance += (targetDistance - this.distance) * lerp;
     const blend = smooth((t - this.switchedAt) / 1.6);
-    const aligned = (Boolean(this.program) || Boolean(this.skeleton)) || surfaceFrame(this.matter.spec, 0, t, this.matter.seed, this.frameScratch) !== null;
+    const aligned = (Boolean(this.customSurface) || Boolean(this.program) || Boolean(this.skeleton)) || surfaceFrame(this.matter.spec, 0, t, this.matter.seed, this.frameScratch) !== null;
     const alignment = aligned ? .98 * smooth((Math.log2(this.count) - 4) / 5) * blend : 0;
-    const sharedSurface = alignment > 0 && ((Boolean(this.program) || Boolean(this.skeleton)) || ['condense', 'cube', 'cuboid', 'dango', 'mobius'].includes(this.matter.spec.shape) || (isWordSurface(this.matter.spec.shape) || isExpandedSurface(this.matter.spec.shape)));
+    const sharedSurface = alignment > 0 && ((Boolean(this.customSurface) || Boolean(this.program) || Boolean(this.skeleton)) || ['condense', 'cube', 'cuboid', 'dango', 'mobius'].includes(this.matter.spec.shape) || (isWordSurface(this.matter.spec.shape) || isExpandedSurface(this.matter.spec.shape)));
     for (let i = 0; i < this.count; i++) {
       const glyph = this.displayedGlyphs[i];
-      const p = this.count === 1
-        ? this.testYaw === null ? [0.018 * Math.sin(t * 1.3), 0.024 * Math.sin(t * 0.9), 0.012 * Math.sin(t)] : [0, 0, 0]
-        : (this.program
+      let p: Vec3;
+      if (this.count === 1) {
+        this.featureWeights[i] = 0;
+        p = this.testYaw === null ? [0.018 * Math.sin(t * 1.3), 0.024 * Math.sin(t * 0.9), 0.012 * Math.sin(t)] : [0, 0, 0];
+      } else if (this.customSurface) {
+        const fw = this.customSurface.sample(glyph.id, i, t, this.matter.seed, this.localPoint, this.frameScratch.x, this.frameScratch.y);
+        this.featureWeights[i] = typeof fw === 'number' ? fw : 0;
+        p = this.localPoint;
+      } else {
+        this.featureWeights[i] = 0;
+        p = this.program
           ? programSurface(this.program, glyph.id, t, this.matter.seed, this.localPoint, sharedSurface ? this.frameScratch.x : undefined, sharedSurface ? this.frameScratch.y : undefined)
           : this.skeleton
           ? skeletonSurface(this.skeleton, glyph.id, t, this.matter.seed, this.localPoint, sharedSurface ? this.frameScratch.x : undefined, sharedSurface ? this.frameScratch.y : undefined)
-          : composedPosition(this.matter.spec, glyph.id, t, this.matter.seed, motion, this.localPoint, sharedSurface ? this.frameScratch : undefined));
+          : composedPosition(this.matter.spec, glyph.id, t, this.matter.seed, motion, this.localPoint, sharedSurface ? this.frameScratch : undefined);
+      }
       // A seed's delay is below .2s and its journey below 3.5s. Settled letters
       // cannot need either hash or their intake source again during this frame.
       const age = t - glyph.born;
@@ -413,6 +464,7 @@ export class GlyphScene {
       }
     }
     this.uploadRange('center', 0, this.count);
+    if (this.customSurface) this.uploadRange('featureWeight', 0, this.count);
     if (alignment > 0) this.uploadRange('surfaceRotation', 0, this.count);
     this.planes.scale.setScalar(this.scale);
     this.planes.rotation.set(this.testYaw === null ? this.turnX + .09 * Math.sin(t * .038) : 0,
@@ -426,8 +478,10 @@ export class GlyphScene {
     this.material.uniforms.distance.value = this.distance;
     this.material.uniforms.scale.value = this.scale;
     this.material.uniforms.alignment.value = alignment;
-    this.material.uniforms.closedSurface.value = this.program ? 1 : this.skeleton ? Number(this.skeleton.family !== 'mobius')
+    this.material.uniforms.closedSurface.value = this.customSurface ? Number(this.customSurface.isClosed())
+      : this.program ? 1 : this.skeleton ? Number(this.skeleton.family !== 'mobius')
       : ['condense', 'cube', 'cuboid', 'dango', ...CLOSED_WORD_SURFACES, ...CLOSED_EXPANDED_SURFACES].includes(this.matter.spec.shape) ? 1 : 0;
+    this.material.uniforms.rimEnhance.value = this.customSurface?.useRimEnhance?.() ? 1 : 0;
     this.material.uniforms.testPose.value = this.testYaw !== null;
     this.material.uniforms.testYaw.value = this.testYaw ?? 0;
     this.renderer.render(this.scene, this.camera);

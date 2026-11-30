@@ -41,3 +41,6 @@ node_modules
 /research/small-model-sweep-special-runtime-20261003/SOURCE-READS-R2.json
 /research/small-model-sweep-special-runtime-20261003/SOURCE-READS-R3.json
 /research/small-model-sweep-special-runtime-20261003/SOURCE-READS-R4.json
+
+# Local scratchpad for ambient-lab file-watch bridge
+scratchpad.md
