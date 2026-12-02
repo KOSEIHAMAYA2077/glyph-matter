@@ -23,8 +23,13 @@ enum VertexModelerError: Error, LocalizedError {
 }
 
 final class VertexModelerClient {
-    static let defaultModel = "gemini-3.8-flash"
-    static let supportedModels = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
+    static let defaultModel = "gemini-4-hydrogen"
+    static let supportedModels = [
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    ]
 
     var autoCooldownSeconds: TimeInterval = 15.0
     private var config: VertexConfig
@@ -135,6 +140,14 @@ final class VertexModelerClient {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    var savedBlueprints: [SDFBlueprint] {
+        var uniqueByMotif: [String: SDFBlueprint] = [:]
+        for bp in cache.values where bp.skip != true && !bp.motif.isEmpty && !bp.primitives.isEmpty {
+            uniqueByMotif[bp.motif] = bp
+        }
+        return uniqueByMotif.values.sorted { $0.motif < $1.motif }
+    }
+
     func requestBlueprint(
         for text: String,
         bypassCooldown: Bool,
@@ -150,6 +163,11 @@ final class VertexModelerClient {
         let key = normalizedKey(trimmed)
         if let cached = cache[key] {
             completion(.success(cached.skip == true ? nil : cached))
+            return
+        }
+
+        if let motifHit = savedBlueprints.first(where: { $0.motif.count >= 2 && trimmed.localizedCaseInsensitiveContains($0.motif) }) {
+            completion(.success(motifHit))
             return
         }
 
@@ -221,6 +239,17 @@ final class VertexModelerClient {
         \(text)
         """
 
+        var genConfig: [String: Any] = [
+            "temperature": 0.35,
+            "maxOutputTokens": 2048,
+            "responseMimeType": "application/json",
+        ]
+        if model.hasPrefix("gemini-4") {
+            genConfig["thinkingConfig"] = [
+                "thinkingLevel": "low",
+            ]
+        }
+
         let body: [String: Any] = [
             "contents": [
                 [
@@ -228,11 +257,7 @@ final class VertexModelerClient {
                     "parts": [["text": prompt]],
                 ]
             ],
-            "generationConfig": [
-                "temperature": 0.35,
-                "maxOutputTokens": 1400,
-                "responseMimeType": "application/json",
-            ],
+            "generationConfig": genConfig,
         ]
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
@@ -292,7 +317,11 @@ final class VertexModelerClient {
               let parts = content["parts"] as? [[String: Any]] else {
             throw VertexModelerError.invalidResponse
         }
-        let joined = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        let nonThoughtTexts = parts.compactMap { part -> String? in
+            if (part["thought"] as? Bool) == true { return nil }
+            return part["text"] as? String
+        }
+        let joined = nonThoughtTexts.joined(separator: "\n")
         guard !joined.isEmpty else { throw VertexModelerError.invalidResponse }
         return joined
     }

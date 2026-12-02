@@ -110,6 +110,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var renderer: MascotRenderer!
     var soundEngine = MascotSoundEngine()
     var vertexClient = VertexModelerClient()
+    var savedMenuBlueprints: [SDFBlueprint] = []
     var association = AmbientAssociationEngine(initialShape: .jellyfish, initialInk: .cyan)
     var watcher: FileDeltaWatcher?
     var enterBridge = GlobalEnterBridge()
@@ -490,6 +491,27 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         sdfRoot.submenu = sdfMenu
         menu.addItem(sdfRoot)
 
+        // Saved AI 3D sculptures reusable offline at zero cost
+        let saved = vertexClient.savedBlueprints
+        savedMenuBlueprints = saved
+        let savedRoot = NSMenuItem(title: "保存済みの造形図鑑 (\(saved.count)件)", action: nil, keyEquivalent: "")
+        let savedMenu = NSMenu()
+        if saved.isEmpty {
+            let emptyItem = NSMenuItem(title: "まだありません（AI造形で自動保存）", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            savedMenu.addItem(emptyItem)
+        } else {
+            for (idx, bp) in saved.enumerated() {
+                let item = NSMenuItem(title: bp.motif, action: #selector(selectSavedSDF(_:)), keyEquivalent: "")
+                item.tag = idx
+                item.target = self
+                item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == bp.motif) ? .on : .off
+                savedMenu.addItem(item)
+            }
+        }
+        savedRoot.submenu = savedMenu
+        menu.addItem(savedRoot)
+
         // Visual style submenu
         let styleRoot = NSMenuItem(title: "見た目スタイル", action: nil, keyEquivalent: "")
         let styleMenu = NSMenu()
@@ -769,6 +791,12 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         guard sender.tag >= 0, sender.tag < all.count else { return }
         flashStatus("造形中…")
         sculptBlueprintInBackground(all[sender.tag], statusTag: "サンプル造形")
+    }
+
+    @objc private func selectSavedSDF(_ sender: NSMenuItem) {
+        guard sender.tag >= 0, sender.tag < savedMenuBlueprints.count else { return }
+        flashStatus("造形中…")
+        sculptBlueprintInBackground(savedMenuBlueprints[sender.tag], statusTag: "図鑑")
     }
 
     @objc private func toggleVertexModeling() {

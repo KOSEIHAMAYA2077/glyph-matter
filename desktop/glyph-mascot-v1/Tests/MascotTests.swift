@@ -103,6 +103,17 @@ enum MascotTestRunner {
         }
         assertTrue(parsedSkip.skip == true, "skip flag decoded")
 
+        assertTrue(VertexModelerClient.defaultModel == "gemini-4-hydrogen", "default model is gemini-4-hydrogen")
+        assertTrue(VertexModelerClient.supportedModels.contains("gemini-4-hydrogen"), "hydrogen in supportedModels")
+
+        let thoughtResponse = #"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking about coordinates..."},{"text":"{\"motif\":\"塔\",\"englishName\":\"tower\",\"accentInk\":\"cyan\",\"skip\":false,\"primitives\":[{\"kind\":\"cone\",\"pos\":[0,0,0],\"size\":[0.5,0.9,0.05]}]}"}]}}]}"#
+        guard let extracted = try? VertexModelerClient.extractCandidateText(from: Data(thoughtResponse.utf8)),
+              let parsedThought = try? VertexModelerClient.parseBlueprintJSON(extracted) else {
+            assertTrue(false, "should ignore thought:true parts and decode JSON payload")
+            return
+        }
+        assertTrue(parsedThought.motif == "塔" && parsedThought.primitives.count == 1, "decoded payload without thought pollution")
+
         print("Mascot Swift unit tests passed!")
     }
 }
