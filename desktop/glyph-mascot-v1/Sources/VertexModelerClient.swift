@@ -23,7 +23,8 @@ enum VertexModelerError: Error, LocalizedError {
 }
 
 final class VertexModelerClient {
-    static let defaultModel = "gemini-2.5-flash"
+    static let defaultModel = "gemini-3.8-flash"
+    static let supportedModels = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
     var autoCooldownSeconds: TimeInterval = 15.0
     private var config: VertexConfig
@@ -63,7 +64,10 @@ final class VertexModelerClient {
             return envModel
         }
         let m = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        return m.isEmpty ? Self.defaultModel : m
+        if m.isEmpty || m.hasPrefix("gemini-2.5") {
+            return Self.defaultModel
+        }
+        return m
     }
 
     var isConfigured: Bool { !effectiveApiKey.isEmpty }
@@ -99,7 +103,10 @@ final class VertexModelerClient {
 
     private static func loadConfig() -> VertexConfig {
         if let data = try? Data(contentsOf: configURL),
-           let decoded = try? JSONDecoder().decode(VertexConfig.self, from: data) {
+           var decoded = try? JSONDecoder().decode(VertexConfig.self, from: data) {
+            if decoded.model.hasPrefix("gemini-2.5") || decoded.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                decoded.model = defaultModel
+            }
             return decoded
         }
         let envKey = ProcessInfo.processInfo.environment["VERTEX_API_KEY"] ?? ""

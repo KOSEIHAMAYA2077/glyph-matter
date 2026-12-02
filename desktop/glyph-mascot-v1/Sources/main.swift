@@ -801,7 +801,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         modelRow.spacing = 8
         let modelLabel = NSTextField(labelWithString: "モデル:")
         let modelPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 24), pullsDown: false)
-        let choices = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        let choices = VertexModelerClient.supportedModels
         modelPopup.addItems(withTitles: choices)
         if let idx = choices.firstIndex(of: vertexClient.storedModel) {
             modelPopup.selectItem(at: idx)
