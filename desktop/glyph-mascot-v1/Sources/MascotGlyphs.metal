@@ -13,6 +13,7 @@ struct Uniforms {
     float4 previousWordSeeds; float4 previousWordTime1; float4 previousWordTime2; float4 previousWordTime3; float4 previousWordTime4;
     float4 styleParams; // x: styleMode (0=smoke+accent, 1=design-ah white rim, 2=glyphs only), y: pokeBoost, z: gridU, w: gridV
     float4 accentColor; // rgb: accent color, w: unused
+    float4 juiceParams; // x: feedBoost, y: sleepFactor, z: petJoy, w: unused
 };
 struct Frame { float3 p, u, v; };
 uint hashUnit(uint x) { x=(x^(x>>16))*0x21f0aaad; x=(x^(x>>15))*0x735a2d97; return x^(x>>15); }
@@ -293,6 +294,25 @@ struct SilhouetteRaster {
     float3 viewNormal;
 };
 
+float3 applyJuiceDeform(float3 pos, float t, constant Uniforms &u) {
+    float poke = 1.0 + u.styleParams.y * 0.14 * sin(t * 15.0);
+    float feed = u.juiceParams.x;
+    float gulpY = 1.0 + feed * 0.16 * sin(t * 14.0);
+    float gulpXZ = 1.0 - feed * 0.08 * sin(t * 14.0);
+    pos *= float3(poke * gulpXZ, poke * gulpY, poke * gulpXZ);
+
+    float pet = u.juiceParams.z;
+    pos.x += pet * 0.045 * sin(t * 11.0 + pos.y * 2.2);
+
+    float sleep = u.juiceParams.y;
+    float sleepCurl = mix(1.0, 0.86, sleep);
+    float sleepBreath = 1.0 + sleep * 0.025 * sin(t * 1.4);
+    pos *= float3(sleepCurl * sleepBreath, sleepCurl * 0.92 * sleepBreath, sleepCurl * sleepBreath);
+    pos.y -= sleep * 0.14;
+    pos.y += sin(t * 1.4) * sleep * 0.025;
+    return pos;
+}
+
 vertex SilhouetteRaster silhouetteVertex(
     uint vertexID [[vertex_id]],
     uint instanceID [[instance_id]],
@@ -324,8 +344,7 @@ vertex SilhouetteRaster silhouetteVertex(
         pos = mix(ppos, pos, blend);
     }
 
-    float poke = 1.0 + u.styleParams.y * 0.13 * sin(t * 15.0);
-    pos *= poke;
+    pos = applyJuiceDeform(pos, t, u);
 
     float3 worldCenter = (u.rotation * float4(pos * u.body.y, 1.0)).xyz;
     float3 worldNormal = normalize((u.rotation * float4(cross(f.u, f.v), 0.0)).xyz);
@@ -344,22 +363,25 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
     float3 v = normalize(-r.viewPos);
     float ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
     float rim = pow(1.0 - ndotv, 2.05);
+    float rimBoost = 1.0 + 0.35 * u.juiceParams.x + 0.25 * u.juiceParams.z;
+    float sleepDim = mix(1.0, 0.58, u.juiceParams.y);
 
     if (u.styleParams.x >= 0.5) {
         // Design-Ah crisp dark cutout with sharp chalk-white graphic rim
         float edge = smoothstep(0.38, 0.72, rim);
-        float3 baseCol = float3(0.02, 0.022, 0.03);
-        float3 rimCol = float3(0.97, 0.98, 1.0);
+        float3 baseCol = float3(0.02, 0.022, 0.03) * sleepDim;
+        float3 rimCol = clamp(float3(0.97, 0.98, 1.0) * rimBoost * sleepDim, 0.0, 1.0);
         float3 col = mix(baseCol, rimCol, edge);
-        float alpha = mix(0.90, 0.98, edge);
+        float alpha = mix(0.90, 0.98, edge) * mix(1.0, 0.86, u.juiceParams.y);
         return float4(col, alpha);
     }
 
     // Smoked obsidian silhouette with luminous accent rim
     float edge = smoothstep(0.32, 0.70, rim);
-    float3 baseCol = float3(0.035, 0.045, 0.075);
-    float3 col = mix(baseCol, u.accentColor.rgb, edge);
-    float alpha = mix(0.78, 0.96, edge);
+    float3 baseCol = float3(0.035, 0.045, 0.075) * sleepDim;
+    float3 rimCol = clamp(u.accentColor.rgb * rimBoost * sleepDim, 0.0, 1.0);
+    float3 col = mix(baseCol, rimCol, edge);
+    float alpha = mix(0.78, 0.96, edge) * mix(1.0, 0.86, u.juiceParams.y);
     return float4(col, alpha);
 }
 
@@ -418,10 +440,9 @@ vertex Raster glyphVertex(
     }
     if (u.mode.z == 1) center = float3(.018 * sin(t * 1.3), .024 * sin(t * .9), .012 * sin(t));
 
-    float poke = 1.0 + u.styleParams.y * 0.13 * sin(t * 15.0);
-    center *= poke;
+    center = applyJuiceDeform(center, t, u);
 
-    float arrival = clamp((age - randomUnit(g.identity.y + 5) * .2) / (2.4 + randomUnit(g.identity.y + 4) * 1.1), 0.0, 1.0);
+    float arrival = clamp((age - randomUnit(g.identity.y + 5) * .12) / (1.1 + randomUnit(g.identity.y + 4) * 0.6), 0.0, 1.0);
     if (arrival < 1.0) {
         float sm = arrival * arrival * (3.0 - 2.0 * arrival), envelope = pow(max(0.0, sin(M_PI_F * arrival)), 1.5);
         float angle = randomUnit(g.identity.y) * TAU + arrival * TAU * (1.1 + randomUnit(g.identity.y + 1) * 1.8);
@@ -441,7 +462,8 @@ vertex Raster glyphVertex(
     free = float3(c * free.x - s * free.y, s * free.x + c * free.y, free.z);
 
     float3 plane = mix(free, f.u * on.x + f.v * on.y, u.params.y * blend);
-    float settled = smoothstep(0.0, 3.8, age);
+    float settled = smoothstep(0.0, 2.2, age);
+    float birthFlash = 1.0 - smoothstep(0.0, 1.2, age);
     float3 worldCenter = (u.rotation * float4(center * u.body.y, 1.0)).xyz;
     float3 worldPlane = (u.rotation * float4(plane * u.body.y, 0.0)).xyz;
     float3 birthPlane = float3(quad[vertexID] * g.source.w, 0.0);
@@ -464,11 +486,14 @@ vertex Raster glyphVertex(
 
     float freshness = 1.0 - smoothstep(.6, 7.6, age);
     float3 baseInk = mix(float3(.95, .96, .97), g.ink.xyz, g.ink.w > .5 ? 1.0 : freshness);
-    out.ink = isContour ? mix(baseInk, float3(1.0), 0.35) : baseInk;
+    float3 sleepTint = mix(baseInk, float3(0.70, 0.78, 0.94), u.juiceParams.y * 0.45);
+    float3 flashed = mix(sleepTint, float3(1.0), birthFlash * 0.55);
+    out.ink = isContour ? mix(flashed, float3(1.0), 0.35) : flashed;
     out.isContour = isContour ? 1.0 : 0.0;
 
     float depthLight = .45 + .55 * clamp((1.6 * u.body.y + worldCenter.z) / (3.2 * u.body.y), 0.0, 1.0);
-    out.light = isContour ? max(0.88, depthLight * 1.15) : depthLight;
+    float baseLight = (isContour ? max(0.88, depthLight * 1.15) : depthLight) * mix(1.0, 0.68, u.juiceParams.y);
+    out.light = baseLight * (1.0 + birthFlash * 0.35 + u.juiceParams.x * 0.18);
     if (u.styleParams.x >= 1.5) {
         // Text-only mode on transparent desktop: keep front side brighter and attenuate back side
         float3 normal = normalize((u.rotation * float4(cross(f.u, f.v), 0.0)).xyz);

@@ -12,7 +12,7 @@ mkdir -p "$APP_OUT/Contents/MacOS" "$APP_OUT/Contents/Resources"
 /usr/bin/plutil -lint "$APP_OUT/Contents/Info.plist"
 
 /usr/bin/xcrun --sdk macosx swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
-  -framework AppKit -framework Metal -framework MetalKit -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework ApplicationServices \
+  -framework AppKit -framework AVFoundation -framework Metal -framework MetalKit -framework CoreText -framework ImageIO -framework UniformTypeIdentifiers -framework ApplicationServices \
   "$SCRIPT_DIR/Sources/Matter.swift" \
   "$SCRIPT_DIR/Sources/SurfaceReference.swift" \
   "$SCRIPT_DIR/Sources/WordSurfaceReference.swift" \
@@ -20,6 +20,7 @@ mkdir -p "$APP_OUT/Contents/MacOS" "$APP_OUT/Contents/Resources"
   "$SCRIPT_DIR/Sources/CameraFraming.swift" \
   "$SCRIPT_DIR/Sources/AmbientWatcher.swift" \
   "$SCRIPT_DIR/Sources/GlobalEnterBridge.swift" \
+  "$SCRIPT_DIR/Sources/MascotSound.swift" \
   "$SCRIPT_DIR/Sources/MascotRenderer.swift" \
   "$SCRIPT_DIR/Sources/main.swift" \
   -o "$APP_OUT/Contents/MacOS/GlyphMatterMascot"

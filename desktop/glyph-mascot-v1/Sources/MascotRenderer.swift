@@ -19,6 +19,37 @@ enum MascotVisualStyle: Int, CaseIterable {
     }
 }
 
+enum MascotFontStyle: String, CaseIterable {
+    case gothic
+    case mincho
+    case mono
+
+    var label: String {
+        switch self {
+        case .gothic: return "ゴシック (Hiragino Sans)"
+        case .mincho: return "明朝 (Hiragino Mincho)"
+        case .mono: return "等幅 (Menlo Mono)"
+        }
+    }
+
+    var postScriptName: String {
+        switch self {
+        case .gothic: return "HiraginoSans-W6"
+        case .mincho: return "HiraMinProN-W6"
+        case .mono: return "Menlo-Bold"
+        }
+    }
+
+    func createCTFont(size: CGFloat) -> CTFont {
+        let candidate = CTFontCreateWithName(postScriptName as CFString, size, nil)
+        let actualName = CTFontCopyPostScriptName(candidate) as String
+        if actualName == postScriptName || self == .gothic {
+            return candidate
+        }
+        return CTFontCreateWithName("HiraginoSans-W6" as CFString, size, nil)
+    }
+}
+
 struct MascotGlyphInstance {
     var atlasRect: SIMD4<Float>
     var ink: SIMD4<Float>
@@ -45,17 +76,25 @@ struct MascotUniforms {
     var previousWordTime4: SIMD4<Float> = .zero
     var styleParams: SIMD4<Float> = [0, 0, 28, 18]
     var accentColor: SIMD4<Float> = [0.22, 0.88, 1.0, 1.0]
+    var juiceParams: SIMD4<Float> = .zero
 }
 
 final class MascotAtlas {
     static let cell = 64, columns = 32
     let device: MTLDevice
+    var fontStyle: MascotFontStyle = .gothic
     var ids: [String: Int] = [:]
     var rows = 1
     var texture: MTLTexture!
     var bitmap: [UInt8] = []
 
     init(device: MTLDevice) { self.device = device }
+
+    func setFontStyle(_ style: MascotFontStyle) {
+        guard fontStyle != style else { return }
+        fontStyle = style
+        ids.removeAll()
+    }
 
     func update(_ glyphs: [MetalGlyph]) throws {
         for glyph in glyphs where ids[glyph.text] == nil {
@@ -78,7 +117,7 @@ final class MascotAtlas {
             ) else { throw MetalLabError.bufferFailure }
             context.setAllowsAntialiasing(true)
             context.setShouldAntialias(true)
-            let font = CTFontCreateWithName("HiraginoSans-W6" as CFString, 42, nil)
+            let font = fontStyle.createCTFont(size: 42)
             for (text, index) in ids {
                 let string = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
                 let line = CTLineCreateWithAttributedString(string)
@@ -140,8 +179,17 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var paused = false
     var hidden = false
     var style: MascotVisualStyle = .smokeAccent
+    var fontStyle: MascotFontStyle = .gothic
     var accentInk: MetalInk = .cyan
     var pokeBoost: Float = 0
+    var feedBoost: Float = 0
+    var petJoy: Float = 0
+    var sleepFactor: Float = 0
+    var idleSleepDelay: Double = 90.0
+    private(set) var lastInteractionUptime: Double = ProcessInfo.processInfo.systemUptime
+    private(set) var isSleeping: Bool = false
+    private var forcedSleep: Bool = false
+    var onSleepStateChanged: ((Bool) -> Void)?
     var lastTick: Double?
     var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 1.05
     var renderedScale: Float = 1
@@ -296,6 +344,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     }
 
     func changeShape(_ shape: MetalShape) {
+        wakeUp()
         guard shape != matter.state.shape else { return }
         previousShape = matter.state.shape
         switchedAt = matter.state.time
@@ -305,12 +354,52 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     }
 
     func poke() {
+        wakeUp()
         pokeBoost = 1.0
+        if paused && !hidden { view?.draw() }
+    }
+
+    func triggerFeed() {
+        wakeUp()
+        feedBoost = 1.0
+        if paused && !hidden { view?.draw() }
+    }
+
+    func triggerPet() {
+        wakeUp()
+        petJoy = min(1.0, max(petJoy, 0.45) + 0.35)
+        if paused && !hidden { view?.draw() }
+    }
+
+    func wakeUp() {
+        lastInteractionUptime = ProcessInfo.processInfo.systemUptime
+        forcedSleep = false
+        if isSleeping {
+            isSleeping = false
+            onSleepStateChanged?(false)
+        }
+    }
+
+    func forceSleep() {
+        forcedSleep = true
+        sleepFactor = 1.0
+        if !isSleeping {
+            isSleeping = true
+            onSleepStateChanged?(true)
+        }
         if paused && !hidden { view?.draw() }
     }
 
     func setStyle(_ style: MascotVisualStyle) {
         self.style = style
+        if paused && !hidden { view?.draw() }
+    }
+
+    func setFontStyle(_ style: MascotFontStyle) {
+        guard fontStyle != style else { return }
+        fontStyle = style
+        atlas.setFontStyle(style)
+        try? rebuild()
         if paused && !hidden { view?.draw() }
     }
 
@@ -387,7 +476,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             wordSeeds: word.a, wordTime1: word.b, wordTime2: word.c, wordTime3: word.d, wordTime4: word.e,
             previousWordSeeds: previousWord.a, previousWordTime1: previousWord.b, previousWordTime2: previousWord.c, previousWordTime3: previousWord.d, previousWordTime4: previousWord.e,
             styleParams: [Float(style.rawValue), pokeBoost, Float(Self.gridCols), Float(Self.gridRows)],
-            accentColor: [acc.x, acc.y, acc.z, 1]
+            accentColor: [acc.x, acc.y, acc.z, 1],
+            juiceParams: [feedBoost, sleepFactor, petJoy, 0]
         )
         let rigUniforms = creatureBank.uniforms(
             shape: matter.state.shape, previous: previousShape,
@@ -439,6 +529,19 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         renderedSeedFocus += (exp(-Float(max(0, displayed.count - 1)) / 18) - renderedSeedFocus) * easing
         pokeBoost *= Float(exp(-dt * 3.8))
         if pokeBoost < 0.005 { pokeBoost = 0 }
+        feedBoost *= Float(exp(-dt * 4.5))
+        if feedBoost < 0.005 { feedBoost = 0 }
+        petJoy *= Float(exp(-dt * 2.8))
+        if petJoy < 0.005 { petJoy = 0 }
+
+        let shouldSleep = forcedSleep || ((start - lastInteractionUptime) >= idleSleepDelay)
+        if shouldSleep != isSleeping {
+            isSleeping = shouldSleep
+            onSleepStateChanged?(shouldSleep)
+        }
+        let targetSleep: Float = isSleeping ? 1.0 : 0.0
+        sleepFactor += (targetSleep - sleepFactor) * Float(1 - exp(-dt * 2.2))
+        if abs(sleepFactor - targetSleep) < 0.002 { sleepFactor = targetSleep }
 
         let bw = Float(max(1, view.bounds.width))
         let bh = Float(max(1, view.bounds.height))
@@ -450,7 +553,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         renderedDistance = max(renderedDistance, minimumFramingDistance(scale: renderedScale, formation: renderedFormation, width: bw, height: bh) * zoom)
 
         let age = matter.state.time - (matter.state.batches.last?.at ?? -100)
-        let preferred = (age < 3.8 || pokeBoost > 0.05) ? 30 : 20
+        let preferred = (age < 3.8 || pokeBoost > 0.05 || feedBoost > 0.05 || petJoy > 0.05) ? 30 : 20
         if view.preferredFramesPerSecond != preferred { view.preferredFramesPerSecond = preferred }
 
         guard let command = queue.makeCommandBuffer(),
@@ -469,8 +572,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         onFrame?()
     }
 
-    /// Render a real Metal offscreen PNG (with optional light/dark backing composite) for visual proof.
-    func renderOffscreenPNG(to url: URL, width: Int = 640, height: Int = 640, backdropRGB: (CGFloat, CGFloat, CGFloat)? = nil) throws {
+    /// Render a real Metal offscreen CGImage for PNG proofs and Specimen Cards.
+    func renderOffscreenCGImage(width: Int = 640, height: Int = 640, backdropRGB: (CGFloat, CGFloat, CGFloat)? = nil) throws -> CGImage {
         let colorDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         colorDesc.storageMode = .shared
         colorDesc.usage = [.renderTarget, .shaderRead]
@@ -511,7 +614,6 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             throw MetalLabError.bufferFailure
         }
 
-        let finalImage: CGImage
         if let bg = backdropRGB {
             guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
                 throw MetalLabError.bufferFailure
@@ -520,16 +622,116 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
             ctx.draw(fgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
             guard let composed = ctx.makeImage() else { throw MetalLabError.bufferFailure }
-            finalImage = composed
-        } else {
-            finalImage = fgImage
+            return composed
         }
+        return fgImage
+    }
 
+    private func writePNG(_ image: CGImage, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
             throw MetalLabError.bufferFailure
         }
-        CGImageDestinationAddImage(dest, finalImage, nil)
+        CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else { throw MetalLabError.bufferFailure }
+    }
+
+    /// Render a real Metal offscreen PNG (with optional light/dark backing composite) for visual proof.
+    func renderOffscreenPNG(to url: URL, width: Int = 640, height: Int = 640, backdropRGB: (CGFloat, CGFloat, CGFloat)? = nil) throws {
+        let image = try renderOffscreenCGImage(width: width, height: height, backdropRGB: backdropRGB)
+        try writePNG(image, to: url)
+    }
+
+    /// Exports a 1080x1350 museum-style specimen card PNG featuring the live Metal render and today's eaten words.
+    func exportSpecimenCard(to url: URL, eatenToday: Int, visitedShapes: [MetalShape]) throws {
+        let cardW = 1080
+        let cardH = 1350
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: cardW,
+            height: cardH,
+            bitsPerComponent: 8,
+            bytesPerRow: cardW * 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { throw MetalLabError.bufferFailure }
+
+        let creatureImage = try renderOffscreenCGImage(width: 880, height: 880, backdropRGB: nil)
+        let acc = accentInk.rgb
+        let accentCG = CGColor(red: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 1.0)
+
+        // Deep obsidian museum card background
+        ctx.setFillColor(red: 0.032, green: 0.041, blue: 0.068, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: cardW, height: cardH))
+
+        // Outer & inner hairline architectural frame
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.16)
+        ctx.setLineWidth(2)
+        ctx.stroke(CGRect(x: 36, y: 36, width: cardW - 72, height: cardH - 72))
+
+        // Header divider & specimen stage frame
+        let stageRect = CGRect(x: 100, y: 310, width: 880, height: 880)
+        ctx.setFillColor(red: 0.045, green: 0.058, blue: 0.095, alpha: 1.0)
+        ctx.fill(stageRect)
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.12)
+        ctx.setLineWidth(1.5)
+        ctx.stroke(stageRect)
+
+        // Subtle crosshairs inside the specimen stage
+        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.06)
+        ctx.setLineWidth(1)
+        ctx.move(to: CGPoint(x: stageRect.midX, y: stageRect.minY + 24))
+        ctx.addLine(to: CGPoint(x: stageRect.midX, y: stageRect.maxY - 24))
+        ctx.move(to: CGPoint(x: stageRect.minX + 24, y: stageRect.midY))
+        ctx.addLine(to: CGPoint(x: stageRect.maxX - 24, y: stageRect.midY))
+        ctx.strokePath()
+
+        // Draw offscreen creature render inside stage
+        ctx.draw(creatureImage, in: stageRect)
+
+        // Accent color strip above footer
+        ctx.setFillColor(accentCG)
+        ctx.fill(CGRect(x: 100, y: 288, width: 64, height: 5))
+
+        let drawText: (String, CGPoint, CGFloat, Bool, NSColor) -> Void = { text, origin, size, bold, color in
+            let font = bold ? self.fontStyle.createCTFont(size: size) : CTFontCreateWithName("Menlo-Regular" as CFString, size, nil)
+            let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.saveGState()
+            ctx.textMatrix = .identity
+            ctx.textPosition = origin
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+        }
+
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        let stamp = fmt.string(from: Date())
+        let shapeNo = String(format: "%02d", matter.state.shape.rawValue + 1)
+
+        // Top metadata bar (CGContext y=0 is bottom)
+        drawText("GLYPH MATTER // SPECIMEN NO.\(shapeNo)", CGPoint(x: 72, y: 1244), 22, false, NSColor(white: 0.88, alpha: 0.9))
+        drawText(stamp, CGPoint(x: 785, y: 1244), 20, false, NSColor(white: 0.65, alpha: 0.85))
+
+        // Main Japanese + English creature title
+        let titleColor = NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
+        drawText("\(matter.state.shape.label)  —  \(String(describing: matter.state.shape).uppercased())", CGPoint(x: 100, y: 222), 46, true, titleColor)
+
+        // Subtitle: Font + Style
+        let subColor = NSColor(calibratedRed: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 0.92)
+        drawText("\(style.label)  /  \(fontStyle.label)", CGPoint(x: 100, y: 178), 21, false, subColor)
+
+        // Corpus strip: recent non-seed characters digested today
+        let corpusChars = displayed.filter { $0.id > 0 }.prefix(28).map(\.text).joined()
+        let corpusText = corpusChars.isEmpty ? "（まだ言葉は食べていません）" : corpusChars
+        drawText("CORPUS: \(corpusText)", CGPoint(x: 100, y: 132), 20, true, NSColor(white: 0.82, alpha: 0.9))
+
+        // Bottom KPI row
+        let statsText = "GATHERED: \(eatenToday) 文字   |   ACTIVE GLYPHS: \(displayed.count)   |   FORMS: \(visitedShapes.count)/\(MetalShape.allCases.count)"
+        drawText(statsText, CGPoint(x: 100, y: 80), 20, false, NSColor(white: 0.62, alpha: 0.9))
+
+        guard let cardImage = ctx.makeImage() else { throw MetalLabError.bufferFailure }
+        try writePNG(cardImage, to: url)
     }
 }

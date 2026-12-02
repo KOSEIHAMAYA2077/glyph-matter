@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 
 func assertTrue(_ cond: Bool, _ msg: String) {
@@ -48,6 +49,19 @@ enum MascotTestRunner {
 
         let unchanged = extractEnterText(baseline: "既存の文章", cachedBefore: "既存の文章", nowVal: "既存の文章", afterVal: "既存の文章")
         assertTrue(unchanged.emit == "", "unchanged focus does not emit pre-existing text")
+
+        // 5. Font styles & procedural ASMR sound synthesizer
+        assertTrue(MascotFontStyle.allCases.count == 3, "three mascot font styles defined")
+        for fs in MascotFontStyle.allCases {
+            let ct = fs.createCTFont(size: 32)
+            assertTrue(CTFontGetSize(ct) == 32, "font size matches for \(fs.rawValue)")
+        }
+
+        let tone = MascotSoundEngine.synthesizeToneSamples(frequency: 523.25, duration: 0.14, gain: 0.34)
+        let expectedCount = Int(0.14 * MascotSoundEngine.defaultSampleRate)
+        assertTrue(tone.count == expectedCount, "synthesized sample count matches duration")
+        let maxAbs = tone.map { abs($0) }.max() ?? 0
+        assertTrue(maxAbs > 0.05 && maxAbs <= 1.0, "synthesized tone amplitude stays in valid normalized bounds")
 
         print("Mascot Swift unit tests passed!")
     }

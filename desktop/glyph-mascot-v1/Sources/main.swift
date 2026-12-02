@@ -8,6 +8,7 @@ final class MascotPanel: NSPanel {
 
 final class MascotCanvas: MTKView {
     var onPoke: (() -> Void)?
+    var onPet: ((Float, Float) -> Void)?
     var onDoubleClick: (() -> Void)?
     var onOrbit: ((Float, Float) -> Void)?
     var onZoom: ((Float) -> Void)?
@@ -17,9 +18,31 @@ final class MascotCanvas: MTKView {
     private var windowStartOrigin: NSPoint = .zero
     private var totalDragDistance: CGFloat = 0
     private var isOrbiting = false
+    private var trackingArea: NSTrackingArea?
+    private var lastPetAt: TimeInterval = 0
 
     override var acceptsFirstResponder: Bool { true }
     override var isOpaque: Bool { false }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastPetAt >= 0.09 else { return }
+        lastPetAt = now
+        onPet?(Float(event.deltaX) * 0.0022, Float(event.deltaY) * 0.0022)
+    }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -82,14 +105,18 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var inputPill: NSVisualEffectView!
     var inputField: NSTextField!
     var statusBadge: NSTextField!
+    var sleepBadge: NSTextField!
     var statusItem: NSStatusItem!
     var renderer: MascotRenderer!
+    var soundEngine = MascotSoundEngine()
     var association = AmbientAssociationEngine(initialShape: .jellyfish, initialInk: .cyan)
     var watcher: FileDeltaWatcher?
     var enterBridge = GlobalEnterBridge()
     var enterSyncEnabled = false
     var watchEnabled = true
     var clickThrough = false
+    var eatenTodayCount: Int = 0
+    var visitedShapes: Set<MetalShape> = [.jellyfish]
     var currentSize: CGFloat = 340
 
     let arguments: [String]
@@ -178,7 +205,22 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             r.accentInk = .pink
             r.turnX = 0.25
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("butterfly-on-light.png"), backdropRGB: (0.94, 0.94, 0.96))
-            print("Exported 4 GPU verification PNGs to \(outputDir.path)")
+
+            r.setFontStyle(.mincho)
+            r.changeShape(.jellyfish)
+            r.switchedAt = -100
+            r.style = .designAhWhiteRim
+            r.accentInk = .cyan
+            r.turnX = 0.12
+            r.turnY = -0.22
+            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-mincho.png"), backdropRGB: (0.07, 0.09, 0.13))
+
+            try r.exportSpecimenCard(
+                to: outputDir.appendingPathComponent("specimen-card.png"),
+                eatenToday: 128,
+                visitedShapes: [.jellyfish, .bird, .butterfly]
+            )
+            print("Exported 6 GPU verification PNGs to \(outputDir.path)")
             NSApp.terminate(nil)
         } catch {
             fputs("Headless verification failed: \(error)\n", stderr)
@@ -264,6 +306,20 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         statusBadge.isHidden = true
         container.addSubview(statusBadge)
 
+        sleepBadge = NSTextField(labelWithString: "  z z Z  ")
+        sleepBadge.translatesAutoresizingMaskIntoConstraints = false
+        sleepBadge.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+        sleepBadge.textColor = NSColor(calibratedRed: 0.78, green: 0.87, blue: 1.0, alpha: 0.92)
+        sleepBadge.backgroundColor = NSColor.black.withAlphaComponent(0.42)
+        sleepBadge.drawsBackground = true
+        sleepBadge.isBezeled = false
+        sleepBadge.wantsLayer = true
+        sleepBadge.layer?.cornerRadius = 8
+        sleepBadge.layer?.masksToBounds = true
+        sleepBadge.alignment = .center
+        sleepBadge.isHidden = true
+        container.addSubview(sleepBadge)
+
         NSLayoutConstraint.activate([
             inputPill.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 18),
             inputPill.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -18),
@@ -276,6 +332,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
             statusBadge.centerXAnchor.constraint(equalTo: container.centerXAnchor),
             statusBadge.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+
+            sleepBadge.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            sleepBadge.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
         ])
 
         do {
@@ -287,10 +346,23 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             renderer = try MascotRenderer(view: canvas, matter: matter, shaderURL: shaderURL)
             renderer.style = .smokeAccent
             renderer.accentInk = .cyan
+            renderer.onSleepStateChanged = { [weak self] sleeping in
+                DispatchQueue.main.async {
+                    self?.sleepBadge.isHidden = !sleeping
+                    self?.refreshStatusMenu()
+                }
+            }
 
             canvas.onPoke = { [weak self] in
-                self?.renderer.poke()
-                self?.flashStatus("\(self?.renderer.matter.state.shape.label ?? "")")
+                guard let self else { return }
+                self.renderer.poke()
+                self.soundEngine.playPoke()
+                self.flashStatus("\(self.renderer.matter.state.shape.label)")
+            }
+            canvas.onPet = { [weak self] dx, _ in
+                guard let self else { return }
+                self.renderer.turnY += dx * 0.8
+                self.renderer.triggerPet()
             }
             canvas.onDoubleClick = { [weak self] in
                 self?.toggleInputPill()
@@ -384,6 +456,19 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         styleRoot.submenu = styleMenu
         menu.addItem(styleRoot)
 
+        // Font submenu
+        let fontRoot = NSMenuItem(title: "フォント", action: nil, keyEquivalent: "")
+        let fontMenu = NSMenu()
+        for (index, fontStyle) in MascotFontStyle.allCases.enumerated() {
+            let item = NSMenuItem(title: fontStyle.label, action: #selector(selectFontStyle(_:)), keyEquivalent: "")
+            item.tag = index
+            item.target = self
+            item.state = (renderer?.fontStyle == fontStyle) ? .on : .off
+            fontMenu.addItem(item)
+        }
+        fontRoot.submenu = fontMenu
+        menu.addItem(fontRoot)
+
         // Size submenu
         let sizeRoot = NSMenuItem(title: "ウィンドウサイズ", action: nil, keyEquivalent: "")
         let sizeMenu = NSMenu()
@@ -423,6 +508,20 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             permItem.target = self
             menu.addItem(permItem)
         }
+
+        let soundItem = NSMenuItem(title: "ASMR サウンド", action: #selector(toggleSound), keyEquivalent: "")
+        soundItem.target = self
+        soundItem.state = soundEngine.enabled ? .on : .off
+        menu.addItem(soundItem)
+
+        let saveItem = NSMenuItem(title: "今日の標本カードを保存 (PNG)…", action: #selector(saveSpecimenCard), keyEquivalent: "s")
+        saveItem.target = self
+        menu.addItem(saveItem)
+
+        let sleepTitle = (renderer?.isSleeping == true) ? "起こす" : "うたた寝させる"
+        let sleepItem = NSMenuItem(title: sleepTitle, action: #selector(toggleSleep), keyEquivalent: "")
+        sleepItem.target = self
+        menu.addItem(sleepItem)
 
         let pauseTitle = (renderer?.paused == true) ? "動かす" : "止める"
         let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePause), keyEquivalent: "")
@@ -504,6 +603,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let assoc = association.ingest(text, now: renderer.matter.state.time)
         let explicitShape = MetalShape.inText(text)
         let ink = MetalInk.inText(text) ?? assoc.ink
+        let previousShape = renderer.matter.state.shape
         let res = renderer.matter.add(text, repeatCount: repeats, ink: ink)
         if let explicitShape {
             association.setManualShape(explicitShape, now: renderer.matter.state.time)
@@ -513,8 +613,16 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             renderer.accentInk = assoc.ink
             renderer.changeShape(assoc.shape)
         }
+        let didTransform = renderer.matter.state.shape != previousShape
+        visitedShapes.insert(renderer.matter.state.shape)
+        eatenTodayCount += res.added
         try? renderer.rebuild()
-        renderer.poke()
+        renderer.triggerFeed()
+        if didTransform {
+            soundEngine.playTransform()
+        } else if res.added > 0 {
+            soundEngine.playEat(charCount: charCount)
+        }
         if res.added > 0 {
             let tag = sourceLabel == "scratchpad" ? "連動" : (sourceLabel == "input" ? "追加" : sourceLabel)
             flashStatus("\(tag): \(renderer.matter.state.shape.label)")
@@ -535,7 +643,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         guard let shape = MetalShape(rawValue: sender.tag) else { return }
         association.setManualShape(shape, now: renderer.matter.state.time)
         renderer.changeShape(shape)
+        visitedShapes.insert(shape)
         renderer.poke()
+        soundEngine.playTransform()
         flashStatus(shape.label)
         refreshStatusMenu()
     }
@@ -543,8 +653,61 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     @objc private func selectStyle(_ sender: NSMenuItem) {
         guard let s = MascotVisualStyle(rawValue: sender.tag) else { return }
         renderer.setStyle(s)
+        soundEngine.playPoke()
         flashStatus(s.label)
         refreshStatusMenu()
+    }
+
+    @objc private func selectFontStyle(_ sender: NSMenuItem) {
+        let all = MascotFontStyle.allCases
+        guard sender.tag >= 0, sender.tag < all.count else { return }
+        let style = all[sender.tag]
+        renderer.setFontStyle(style)
+        soundEngine.playPoke()
+        flashStatus(style.label)
+        refreshStatusMenu()
+    }
+
+    @objc private func toggleSound() {
+        soundEngine.enabled.toggle()
+        if soundEngine.enabled { soundEngine.playPoke() }
+        flashStatus(soundEngine.enabled ? "サウンド ON" : "サウンド OFF")
+        refreshStatusMenu()
+    }
+
+    @objc private func toggleSleep() {
+        if renderer.isSleeping {
+            renderer.wakeUp()
+            soundEngine.playPoke()
+            flashStatus("お目覚め")
+        } else {
+            renderer.forceSleep()
+            flashStatus("うたた寝")
+        }
+        refreshStatusMenu()
+    }
+
+    @objc private func saveSpecimenCard() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmm"
+        panel.nameFieldStringValue = "glyph-specimen-\(String(describing: renderer.matter.state.shape))-\(fmt.string(from: Date())).png"
+        NSApp.activate(ignoringOtherApps: true)
+        panel.begin { [weak self] result in
+            guard let self, result == .OK, let url = panel.url else { return }
+            do {
+                try self.renderer.exportSpecimenCard(
+                    to: url,
+                    eatenToday: self.eatenTodayCount,
+                    visitedShapes: Array(self.visitedShapes)
+                )
+                self.soundEngine.playTransform()
+                self.flashStatus("標本カード保存完了")
+            } catch {
+                self.flashStatus("保存失敗: \(error.localizedDescription)")
+            }
+        }
     }
 
     @objc private func selectSize(_ sender: NSMenuItem) {
