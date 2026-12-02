@@ -117,7 +117,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var clickThrough = false
     var eatenTodayCount: Int = 0
     var visitedShapes: Set<MetalShape> = [.jellyfish]
-    var currentSize: CGFloat = 340
+    var currentSize: CGFloat = 460
 
     let arguments: [String]
 
@@ -374,7 +374,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             canvas.onZoom = { [weak self] delta in
                 guard let r = self?.renderer else { return }
-                r.zoom = max(0.65, min(2.2, r.zoom * exp(delta)))
+                r.zoom = max(0.45, min(2.2, r.zoom * exp(delta)))
             }
             canvas.contextMenuProvider = { [weak self] in
                 self?.buildMenu() ?? NSMenu()
@@ -472,7 +472,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         // Size submenu
         let sizeRoot = NSMenuItem(title: "ウィンドウサイズ", action: nil, keyEquivalent: "")
         let sizeMenu = NSMenu()
-        for (label, size) in [("小 (260)", 260), ("中 (340)", 340), ("大 (440)", 440)] {
+        for (label, size) in [("小 (340)", 340), ("中 (460)", 460), ("大 (600)", 600)] {
             let item = NSMenuItem(title: label, action: #selector(selectSize(_:)), keyEquivalent: "")
             item.tag = size
             item.target = self

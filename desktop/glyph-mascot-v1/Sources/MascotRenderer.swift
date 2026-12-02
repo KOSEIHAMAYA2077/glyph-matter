@@ -191,7 +191,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     private var forcedSleep: Bool = false
     var onSleepStateChanged: ((Bool) -> Void)?
     var lastTick: Double?
-    var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 1.05
+    var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 0.80
     var renderedScale: Float = 1
     var renderedFormation: Float = 0
     var renderedDistance: Float = 4.2
@@ -426,7 +426,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let scale = currentGrowth()
         let fit = max(1, 0.93 / max(0.1, width / max(1, height)))
         let mobiusFit: Float = matter.state.shape == .mobius ? 1 + 0.2 * renderedFormation : 1
-        let original = (3.8 + (scale - 1) * 4.1 + 0.7 * renderedFormation) * fit * mobiusFit
+        let original = (3.4 + (scale - 1) * 3.4 + 0.55 * renderedFormation) * fit * mobiusFit
         return max(original, minimumFramingDistance(scale: scale, formation: renderedFormation, width: width, height: height)) * zoom
     }
 
@@ -461,7 +461,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         translation.columns.3.z = -distance
         let density = min(1, max(0, (log2(Float(max(1, n))) - 4) / 5))
         let alignment = 0.98 * density * density * (3 - 2 * density)
-        let baseSize = max(0.068, 0.148 / pow(max(1, Float(n) / 80), 0.10))
+        let baseSize = max(0.115, 0.235 / pow(max(1, Float(n) / 80), 0.08))
         let projectionScale = max(1, height) / (2 * tan(Float.pi * 43 / 360))
         let size = baseSize + (104 * distance / projectionScale / scale - baseSize) * renderedSeedFocus
         let word = metalWordPhases(time: matter.state.time, seed: matter.state.seed)
