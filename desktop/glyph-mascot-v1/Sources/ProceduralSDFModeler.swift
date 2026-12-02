@@ -14,9 +14,15 @@ struct SDFPrimitive: Codable, Equatable {
 struct SDFBlueprint: Codable, Equatable {
     var motif: String
     var englishName: String
+    var variant: String?
     var accentInk: String?
     var primitives: [SDFPrimitive]
     var skip: Bool?
+
+    var displayTitle: String {
+        let v = (variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? motif : "\(motif)（\(v)）"
+    }
 }
 
 struct MascotMeshVertex {
@@ -34,9 +40,15 @@ struct MascotSurfaceSample {
 struct SculptedMeshModel {
     let motif: String
     let englishName: String
+    let variant: String?
     let accentInk: MetalInk
     let vertices: [MascotMeshVertex]
     let samples: [MascotSurfaceSample]
+
+    var displayTitle: String {
+        let v = (variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return v.isEmpty ? motif : "\(motif)（\(v)）"
+    }
 }
 
 enum ProceduralSDFModeler {
@@ -443,6 +455,7 @@ enum ProceduralSDFModeler {
         return SculptedMeshModel(
             motif: blueprint.motif,
             englishName: blueprint.englishName,
+            variant: blueprint.variant,
             accentInk: ink,
             vertices: outVertices,
             samples: samples

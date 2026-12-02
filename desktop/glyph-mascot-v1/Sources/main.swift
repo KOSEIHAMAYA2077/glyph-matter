@@ -110,7 +110,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var renderer: MascotRenderer!
     var soundEngine = MascotSoundEngine()
     var vertexClient = VertexModelerClient()
-    var savedMenuBlueprints: [SDFBlueprint] = []
+    var savedMenuEntries: [SavedSculptureEntry] = []
+    var lastSculptPromptText: String = ""
     var association = AmbientAssociationEngine(initialShape: .jellyfish, initialInk: .cyan)
     var watcher: FileDeltaWatcher?
     var enterBridge = GlobalEnterBridge()
@@ -491,26 +492,52 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         sdfRoot.submenu = sdfMenu
         menu.addItem(sdfRoot)
 
-        // Saved AI 3D sculptures reusable offline at zero cost
-        let saved = vertexClient.savedBlueprints
-        savedMenuBlueprints = saved
-        let savedRoot = NSMenuItem(title: "保存済みの造形図鑑 (\(saved.count)件)", action: nil, keyEquivalent: "")
+        // Saved AI 3D sculptures grouped by motif (with multi-variant submenus)
+        let groups = vertexClient.groupedLibrary
+        var flatEntries: [SavedSculptureEntry] = []
+        let savedRoot = NSMenuItem(title: "保存済みの造形図鑑 (\(vertexClient.savedCount)体)", action: nil, keyEquivalent: "")
         let savedMenu = NSMenu()
-        if saved.isEmpty {
+        if groups.isEmpty {
             let emptyItem = NSMenuItem(title: "まだありません（AI造形で自動保存）", action: nil, keyEquivalent: "")
             emptyItem.isEnabled = false
             savedMenu.addItem(emptyItem)
         } else {
-            for (idx, bp) in saved.enumerated() {
-                let item = NSMenuItem(title: bp.motif, action: #selector(selectSavedSDF(_:)), keyEquivalent: "")
-                item.tag = idx
-                item.target = self
-                item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == bp.motif) ? .on : .off
-                savedMenu.addItem(item)
+            for group in groups {
+                if group.entries.count == 1, let only = group.entries.first {
+                    let tagIdx = flatEntries.count
+                    flatEntries.append(only)
+                    let item = NSMenuItem(title: only.blueprint.displayTitle, action: #selector(selectSavedSDF(_:)), keyEquivalent: "")
+                    item.tag = tagIdx
+                    item.target = self
+                    item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == only.blueprint.displayTitle) ? .on : .off
+                    savedMenu.addItem(item)
+                } else {
+                    let groupRoot = NSMenuItem(title: "\(group.motif) (\(group.entries.count)種)", action: nil, keyEquivalent: "")
+                    let sub = NSMenu()
+                    for entry in group.entries {
+                        let tagIdx = flatEntries.count
+                        flatEntries.append(entry)
+                        let vTitle = entry.variant.isEmpty ? "通常" : entry.variant
+                        let item = NSMenuItem(title: vTitle, action: #selector(selectSavedSDF(_:)), keyEquivalent: "")
+                        item.tag = tagIdx
+                        item.target = self
+                        item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == entry.blueprint.displayTitle) ? .on : .off
+                        sub.addItem(item)
+                    }
+                    groupRoot.submenu = sub
+                    savedMenu.addItem(groupRoot)
+                }
             }
         }
+        savedMenuEntries = flatEntries
         savedRoot.submenu = savedMenu
         menu.addItem(savedRoot)
+
+        if vertexClient.isConfigured {
+            let regenItem = NSMenuItem(title: "今のモチーフで別の形を生成 (別バリエーション)", action: #selector(regenerateVariant), keyEquivalent: "r")
+            regenItem.target = self
+            menu.addItem(regenItem)
+        }
 
         // Visual style submenu
         let styleRoot = NSMenuItem(title: "見た目スタイル", action: nil, keyEquivalent: "")
@@ -723,10 +750,12 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         refreshStatusMenu()
 
         if willUseRemoteAI {
+            lastSculptPromptText = text
             let isManual = (sourceLabel == "input")
             vertexClient.requestBlueprint(
                 for: text,
                 bypassCooldown: isManual,
+                forceNewVariant: false,
                 onRemoteStart: { [weak self] in
                     DispatchQueue.main.async { self?.flashStatus("モデリング中…") }
                 },
@@ -757,9 +786,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.renderer.applyCustomModel(model)
-                self.visitedMotifs.insert(model.motif)
+                self.visitedMotifs.insert(model.displayTitle)
                 self.soundEngine.playTransform()
-                self.flashStatus("\(statusTag): \(model.motif)")
+                self.flashStatus("\(statusTag): \(model.displayTitle)")
                 self.refreshStatusMenu()
             }
         }
@@ -794,9 +823,43 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     @objc private func selectSavedSDF(_ sender: NSMenuItem) {
-        guard sender.tag >= 0, sender.tag < savedMenuBlueprints.count else { return }
+        guard sender.tag >= 0, sender.tag < savedMenuEntries.count else { return }
+        let entry = savedMenuEntries[sender.tag]
+        lastSculptPromptText = entry.motif
         flashStatus("造形中…")
-        sculptBlueprintInBackground(savedMenuBlueprints[sender.tag], statusTag: "図鑑")
+        sculptBlueprintInBackground(entry.blueprint, statusTag: "図鑑")
+    }
+
+    @objc private func regenerateVariant() {
+        let basePrompt: String
+        if !lastSculptPromptText.isEmpty {
+            basePrompt = lastSculptPromptText
+        } else if renderer.isCustomMeshActive, let motif = renderer.customModel?.motif {
+            basePrompt = motif
+        } else {
+            basePrompt = renderer.matter.state.shape.label
+        }
+        vertexClient.requestBlueprint(
+            for: basePrompt,
+            bypassCooldown: true,
+            forceNewVariant: true,
+            onRemoteStart: { [weak self] in
+                DispatchQueue.main.async { self?.flashStatus("別造形を生成中…") }
+            },
+            completion: { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .success(let blueprint):
+                    if let blueprint {
+                        self.sculptBlueprintInBackground(blueprint, statusTag: "別造形")
+                    }
+                case .failure(let err):
+                    DispatchQueue.main.async {
+                        self.flashStatus("AI造形エラー: \(err.localizedDescription)")
+                    }
+                }
+            }
+        )
     }
 
     @objc private func toggleVertexModeling() {

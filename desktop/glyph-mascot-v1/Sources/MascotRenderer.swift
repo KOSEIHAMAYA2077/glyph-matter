@@ -185,7 +185,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var isCustomMeshActive: Bool = false
     var wasCustomMeshActive: Bool = false
     var glyphScaleMultiplier: Float = 1.0
-    var currentMotifLabel: String { isCustomMeshActive ? (customModel?.motif ?? matter.state.shape.label) : matter.state.shape.label }
+    var currentMotifLabel: String { isCustomMeshActive ? (customModel?.displayTitle ?? matter.state.shape.label) : matter.state.shape.label }
     var currentMotifEnglish: String { isCustomMeshActive ? (customModel?.englishName ?? String(describing: matter.state.shape)) : String(describing: matter.state.shape) }
     var displayed: [MetalGlyph] = []
     var previousShape: MetalShape

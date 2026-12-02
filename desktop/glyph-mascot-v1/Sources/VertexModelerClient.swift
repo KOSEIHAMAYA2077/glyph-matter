@@ -6,6 +6,15 @@ struct VertexConfig: Codable {
     var enabled: Bool
 }
 
+struct SavedSculptureEntry: Codable, Equatable {
+    var id: String
+    var motif: String
+    var variant: String
+    var sourceKey: String
+    var createdAt: Double
+    var blueprint: SDFBlueprint
+}
+
 enum VertexModelerError: Error, LocalizedError {
     case missingAPIKey
     case invalidResponse
@@ -32,9 +41,13 @@ final class VertexModelerClient {
     ]
 
     var autoCooldownSeconds: TimeInterval = 15.0
+    var maxAutoVariantsPerMotif: Int = 6
+
     private var config: VertexConfig
-    private var cache: [String: SDFBlueprint] = [:]
+    private var library: [SavedSculptureEntry] = []
+    private var skipKeys: Set<String> = []
     private var lastRemoteRequestAt: TimeInterval = -1000
+    private var passiveCycleCursor: Int = 0
     private let queue = DispatchQueue(label: "org.glyphmatter.mascot.vertex", qos: .userInitiated)
 
     private static var supportDir: URL {
@@ -46,13 +59,17 @@ final class VertexModelerClient {
         supportDir.appendingPathComponent("vertex-config.json")
     }
 
-    private static var cacheURL: URL {
+    private static var legacyCacheURL: URL {
         supportDir.appendingPathComponent("blueprint-cache.json")
+    }
+
+    private static var libraryURL: URL {
+        supportDir.appendingPathComponent("sculpture-library.json")
     }
 
     init() {
         self.config = Self.loadConfig()
-        self.cache = Self.loadCache()
+        self.library = Self.loadLibrary()
     }
 
     var effectiveApiKey: String {
@@ -86,6 +103,31 @@ final class VertexModelerClient {
 
     var storedModel: String { effectiveModel }
 
+    var savedCount: Int { library.count }
+
+    var groupedLibrary: [(motif: String, entries: [SavedSculptureEntry])] {
+        Self.groupByMotif(library)
+    }
+
+    static func groupByMotif(_ entries: [SavedSculptureEntry]) -> [(motif: String, entries: [SavedSculptureEntry])] {
+        var buckets: [String: [SavedSculptureEntry]] = [:]
+        for entry in entries where !entry.motif.isEmpty && !entry.blueprint.primitives.isEmpty {
+            buckets[entry.motif, default: []].append(entry)
+        }
+        return buckets
+            .map { (motif: $0.key, entries: $0.value.sorted { $0.createdAt < $1.createdAt }) }
+            .sorted { $0.motif < $1.motif }
+    }
+
+    func existingVariants(matching text: String) -> [SavedSculptureEntry] {
+        let key = normalizedKey(text)
+        guard !key.isEmpty else { return [] }
+        return library.filter { entry in
+            let m = entry.motif.trimmingCharacters(in: .whitespacesAndNewlines)
+            return m.count >= 2 && (key.contains(m.lowercased()) || m.lowercased() == key)
+        }
+    }
+
     func saveConfig(apiKey: String?, model: String, enabled: Bool) {
         if let apiKey {
             config.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,39 +160,64 @@ final class VertexModelerClient {
         return VertexConfig(apiKey: "", model: defaultModel, enabled: !envKey.isEmpty)
     }
 
-    private static func loadCache() -> [String: SDFBlueprint] {
-        guard let data = try? Data(contentsOf: cacheURL),
-              let decoded = try? JSONDecoder().decode([String: SDFBlueprint].self, from: data) else {
-            return [:]
+    private static func loadLibrary() -> [SavedSculptureEntry] {
+        if let data = try? Data(contentsOf: libraryURL),
+           let decoded = try? JSONDecoder().decode([SavedSculptureEntry].self, from: data) {
+            return decoded
         }
-        return decoded
+        // Migrate legacy blueprint-cache.json once if present
+        guard let legacyData = try? Data(contentsOf: legacyCacheURL),
+              let legacy = try? JSONDecoder().decode([String: SDFBlueprint].self, from: legacyData) else {
+            return []
+        }
+        var migrated: [SavedSculptureEntry] = []
+        var seenMotifs: Set<String> = []
+        for (sourceKey, bp) in legacy where bp.skip != true && !bp.motif.isEmpty && !bp.primitives.isEmpty {
+            let sig = "\(bp.motif)::\(bp.variant ?? "")::\(bp.primitives.count)"
+            if seenMotifs.contains(sig) { continue }
+            seenMotifs.insert(sig)
+            var updatedBp = bp
+            let v = (bp.variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if v.isEmpty {
+                updatedBp.variant = nil
+            }
+            migrated.append(SavedSculptureEntry(
+                id: UUID().uuidString,
+                motif: bp.motif,
+                variant: v,
+                sourceKey: sourceKey,
+                createdAt: Date().timeIntervalSince1970,
+                blueprint: updatedBp
+            ))
+        }
+        if !migrated.isEmpty {
+            saveLibraryStatic(migrated)
+        }
+        return migrated
     }
 
-    private func saveCache() {
+    private static func saveLibraryStatic(_ entries: [SavedSculptureEntry]) {
         do {
-            try FileManager.default.createDirectory(at: Self.supportDir, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(cache)
-            try data.write(to: Self.cacheURL, options: [.atomic])
+            try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(entries)
+            try data.write(to: libraryURL, options: [.atomic])
         } catch {
             // Non-fatal
         }
+    }
+
+    private func saveLibrary() {
+        Self.saveLibraryStatic(library)
     }
 
     private func normalizedKey(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    var savedBlueprints: [SDFBlueprint] {
-        var uniqueByMotif: [String: SDFBlueprint] = [:]
-        for bp in cache.values where bp.skip != true && !bp.motif.isEmpty && !bp.primitives.isEmpty {
-            uniqueByMotif[bp.motif] = bp
-        }
-        return uniqueByMotif.values.sorted { $0.motif < $1.motif }
-    }
-
     func requestBlueprint(
         for text: String,
         bypassCooldown: Bool,
+        forceNewVariant: Bool = false,
         onRemoteStart: (() -> Void)? = nil,
         completion: @escaping (Result<SDFBlueprint?, Error>) -> Void
     ) {
@@ -161,14 +228,23 @@ final class VertexModelerClient {
         }
 
         let key = normalizedKey(trimmed)
-        if let cached = cache[key] {
-            completion(.success(cached.skip == true ? nil : cached))
-            return
-        }
+        let related = existingVariants(matching: trimmed)
 
-        if let motifHit = savedBlueprints.first(where: { $0.motif.count >= 2 && trimmed.localizedCaseInsensitiveContains($0.motif) }) {
-            completion(.success(motifHit))
-            return
+        if !forceNewVariant {
+            if skipKeys.contains(key) {
+                completion(.success(nil))
+                return
+            }
+            if let exactHit = library.first(where: { $0.sourceKey == key }) {
+                completion(.success(exactHit.blueprint))
+                return
+            }
+            if !bypassCooldown && related.count >= maxAutoVariantsPerMotif {
+                let pick = related[passiveCycleCursor % related.count]
+                passiveCycleCursor += 1
+                completion(.success(pick.blueprint))
+                return
+            }
         }
 
         let apiKey = effectiveApiKey
@@ -178,22 +254,41 @@ final class VertexModelerClient {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if !bypassCooldown && (now - lastRemoteRequestAt) < autoCooldownSeconds {
-            completion(.success(nil))
+        if !bypassCooldown && !forceNewVariant && (now - lastRemoteRequestAt) < autoCooldownSeconds {
+            if !related.isEmpty {
+                let pick = related[passiveCycleCursor % related.count]
+                passiveCycleCursor += 1
+                completion(.success(pick.blueprint))
+            } else {
+                completion(.success(nil))
+            }
             return
         }
         lastRemoteRequestAt = now
         onRemoteStart?()
 
+        let existingVariantsList = related.map { entry in
+            entry.variant.isEmpty ? entry.motif : "\(entry.motif)（\(entry.variant)）"
+        }
         let model = effectiveModel
         queue.async { [weak self] in
-            self?.performRemoteRequest(text: trimmed, cacheKey: key, apiKey: apiKey, model: model, completion: completion)
+            self?.performRemoteRequest(
+                text: trimmed,
+                cacheKey: key,
+                existingVariants: existingVariantsList,
+                forceNewVariant: forceNewVariant,
+                apiKey: apiKey,
+                model: model,
+                completion: completion
+            )
         }
     }
 
     private func performRemoteRequest(
         text: String,
         cacheKey: String,
+        existingVariants: [String],
+        forceNewVariant: Bool,
         apiKey: String,
         model: String,
         completion: @escaping (Result<SDFBlueprint?, Error>) -> Void
@@ -203,12 +298,27 @@ final class VertexModelerClient {
             return
         }
 
+        let variantDirective: String
+        if existingVariants.isEmpty && !forceNewVariant {
+            variantDirective = """
+            Set "variant" to a short Japanese nuance/pose/style label (2 to 8 characters, e.g. "丸まる", "湯気マグ", "飛行", "夜景") matching the context of the text.
+            """
+        } else {
+            let listText = existingVariants.isEmpty ? "(none yet)" : existingVariants.joined(separator: ", ")
+            variantDirective = """
+            The user ALREADY owns these variants in their collection: \(listText).
+            You MUST invent a NOTICEABLY DIFFERENT silhouette, pose, action, proportion, or subtype that captures the nuance of the new text (for example: curling vs jumping vs stretching, hot mug vs iced tall glass, side view vs soaring open-wing pose). Give it a distinct "variant" label (2 to 8 Japanese chars) that does not repeat the existing labels.
+            """
+        }
+
         let prompt = """
         You are the 3D silhouette sculptor for a poetic desktop glyph creature ("Design-Ah" minimalist dark sculpture covered in Japanese characters).
-        Analyze the user text below and extract ONE most distinctive, concrete visual object, animal, food, instrument, or landmark.
-        If the text is only conversational filler (e.g. "了解", "ありがとう", "おけ", "ok", "www", short greetings with no visual image), return {"motif":"","englishName":"none","primitives":[],"skip":true}.
+        Analyze the user text below and extract ONE most distinctive, concrete visual object, animal, food, instrument, scene element, or landmark.
+        If the text is only conversational filler (e.g. "了解", "ありがとう", "おけ", "ok", "www", short greetings with no visual image), return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true}.
 
-        Otherwise design a bold, instantly recognizable 3D SDF sculpture centered near [0, 0, 0] inside [-1.0, 1.0]^3 using 5 to 15 primitives.
+        \(variantDirective)
+
+        Design a bold, instantly recognizable 3D SDF sculpture centered near [0, 0, 0] inside [-1.0, 1.0]^3 using 5 to 15 primitives.
         Available primitive kinds and exact `size` semantics:
         - "sphere": [radius]
         - "ellipsoid": [rx, ry, rz]
@@ -228,7 +338,8 @@ final class VertexModelerClient {
 
         Output ONLY valid JSON matching:
         {
-          "motif": "日本語のモチーフ名（2〜10文字）",
+          "motif": "日本語の基本モチーフ名（2〜8文字、例: 猫, コーヒー, 東京タワー）",
+          "variant": "姿勢や文脈を表すラベル（2〜8文字、例: 丸まる, 跳ぶ, アイス, 夜）",
           "englishName": "snake_case_english_name",
           "accentInk": "cyan" | "yellow" | "pink" | "red" | "green" | "blue" | "purple" | "white",
           "skip": false,
@@ -240,7 +351,7 @@ final class VertexModelerClient {
         """
 
         var genConfig: [String: Any] = [
-            "temperature": 0.35,
+            "temperature": forceNewVariant ? 0.55 : 0.42,
             "maxOutputTokens": 2048,
             "responseMimeType": "application/json",
         ]
@@ -288,8 +399,9 @@ final class VertexModelerClient {
             }
             do {
                 let rawText = try Self.extractCandidateText(from: data)
-                let bp = try Self.parseBlueprintJSON(rawText)
+                var bp = try Self.parseBlueprintJSON(rawText)
                 if bp.skip == true {
+                    self?.skipKeys.insert(cacheKey)
                     completion(.success(nil))
                     return
                 }
@@ -297,11 +409,24 @@ final class VertexModelerClient {
                     completion(.failure(VertexModelerError.emptyBlueprint))
                     return
                 }
-                self?.cache[cacheKey] = bp
-                if !bp.motif.isEmpty {
-                    self?.cache[bp.motif.lowercased()] = bp
+                if let self {
+                    let sameMotifCount = self.library.filter { $0.motif == bp.motif }.count
+                    var resolvedVariant = (bp.variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if resolvedVariant.isEmpty && sameMotifCount > 0 {
+                        resolvedVariant = "案\(sameMotifCount + 1)"
+                    }
+                    bp.variant = resolvedVariant.isEmpty ? nil : resolvedVariant
+                    let entry = SavedSculptureEntry(
+                        id: UUID().uuidString,
+                        motif: bp.motif,
+                        variant: resolvedVariant,
+                        sourceKey: forceNewVariant ? "\(cacheKey)#\(UUID().uuidString.prefix(6))" : cacheKey,
+                        createdAt: Date().timeIntervalSince1970,
+                        blueprint: bp
+                    )
+                    self.library.append(entry)
+                    self.saveLibrary()
                 }
-                self?.saveCache()
                 completion(.success(bp))
             } catch {
                 completion(.failure(error))

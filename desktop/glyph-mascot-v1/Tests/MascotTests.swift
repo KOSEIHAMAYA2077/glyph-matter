@@ -114,6 +114,43 @@ enum MascotTestRunner {
         }
         assertTrue(parsedThought.motif == "塔" && parsedThought.primitives.count == 1, "decoded payload without thought pollution")
 
+        // 7. Multi-variant sculpture blueprints & motif grouping
+        let catCurled = SDFBlueprint(
+            motif: "猫",
+            englishName: "cat_curled",
+            variant: "丸まる",
+            accentInk: "yellow",
+            primitives: [SDFPrimitive(kind: "sphere", pos: [0, 0, 0], size: [0.6])],
+            skip: false
+        )
+        let catJumping = SDFBlueprint(
+            motif: "猫",
+            englishName: "cat_jumping",
+            variant: "ジャンプ",
+            accentInk: "cyan",
+            primitives: [SDFPrimitive(kind: "capsule", pos: [0, 0.2, 0], size: [0.3, 0.6])],
+            skip: false
+        )
+        assertTrue(catCurled.displayTitle == "猫（丸まる）", "displayTitle includes variant")
+        if let catMesh = ProceduralSDFModeler.buildModel(from: catJumping) {
+            assertTrue(catMesh.displayTitle == "猫（ジャンプ）", "SculptedMeshModel preserves variant displayTitle")
+        } else {
+            assertTrue(false, "catJumping mesh build failed")
+        }
+        let entries = [
+            SavedSculptureEntry(id: "1", motif: "猫", variant: "丸まる", sourceKey: "猫が丸まる", createdAt: 100, blueprint: catCurled),
+            SavedSculptureEntry(id: "2", motif: "猫", variant: "ジャンプ", sourceKey: "猫がジャンプ", createdAt: 200, blueprint: catJumping),
+        ]
+        let groups = VertexModelerClient.groupByMotif(entries)
+        assertTrue(groups.count == 1 && groups[0].motif == "猫" && groups[0].entries.count == 2, "multi-variant entries grouped under same motif")
+
+        let variantJSON = #"{"motif":"コーヒー","variant":"アイス","englishName":"iced_coffee","accentInk":"cyan","skip":false,"primitives":[{"kind":"cylinder","pos":[0,0,0],"size":[0.35,0.7]}]}"#
+        guard let parsedVar = try? VertexModelerClient.parseBlueprintJSON(variantJSON) else {
+            assertTrue(false, "should decode variant JSON")
+            return
+        }
+        assertTrue(parsedVar.variant == "アイス" && parsedVar.displayTitle == "コーヒー（アイス）", "decoded variant field")
+
         print("Mascot Swift unit tests passed!")
     }
 }
