@@ -48,3 +48,9 @@ scratchpad.md
 # Desktop mascot build & verification artifacts
 desktop/glyph-mascot-v1/dist/
 desktop/glyph-mascot-v1/verify-out/
+
+# Local Vertex AI & user credentials / caches
+vertex-config.json
+blueprint-cache.json
+*credentials*.json
+*service-account*.json

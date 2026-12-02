@@ -14,7 +14,10 @@ struct Uniforms {
     float4 styleParams; // x: styleMode (0=smoke+accent, 1=design-ah white rim, 2=glyphs only), y: pokeBoost, z: gridU, w: gridV
     float4 accentColor; // rgb: accent color, w: unused
     float4 juiceParams; // x: feedBoost, y: sleepFactor, z: petJoy, w: unused
+    uint4 meshFlags;    // x: customActive, y: customSampleCount, z: prevCustomActive, w: prevSampleCount
 };
+struct MeshVertex { float4 position; float4 normal; };
+struct SurfaceSample { float4 position; float4 normal; float4 tangentU; float4 tangentV; };
 struct Frame { float3 p, u, v; };
 uint hashUnit(uint x) { x=(x^(x>>16))*0x21f0aaad; x=(x^(x>>15))*0x735a2d97; return x^(x>>15); }
 float randomUnit(uint x) { return float(hashUnit(x))/4294967296.0; }
@@ -357,6 +360,30 @@ vertex SilhouetteRaster silhouetteVertex(
     return out;
 }
 
+vertex SilhouetteRaster meshSilhouetteVertex(
+    uint vertexID [[vertex_id]],
+    constant Uniforms &u [[buffer(0)]],
+    const device MeshVertex *verts [[buffer(1)]]
+) {
+    MeshVertex mv = verts[vertexID];
+    float t = u.body.x;
+    float blend = smoothstep(0.0, 1.2, t - u.params.z);
+    float morphPop = mix(0.84, 1.0, blend);
+    float3 pos = mv.position.xyz * u.body.z * morphPop;
+    pos = applyJuiceDeform(pos, t, u);
+
+    float3 worldCenter = (u.rotation * float4(pos * u.body.y, 1.0)).xyz;
+    float3 nrm = length(mv.normal.xyz) > 1e-5 ? normalize(mv.normal.xyz) : float3(0.0, 1.0, 0.0);
+    float3 worldNormal = normalize((u.rotation * float4(nrm, 0.0)).xyz);
+    float3 viewPos = worldCenter + float3(0.0, 0.0, -u.params.x);
+
+    SilhouetteRaster out;
+    out.position = u.viewProjection * float4(worldCenter, 1.0);
+    out.viewPos = viewPos;
+    out.viewNormal = worldNormal;
+    return out;
+}
+
 fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uniforms &u [[buffer(0)]]) {
     if (u.styleParams.x >= 1.5) discard_fragment();
     float3 n = normalize(r.viewNormal);
@@ -416,27 +443,44 @@ vertex Raster glyphVertex(
     uint instanceID [[instance_id]],
     constant Uniforms &u [[buffer(0)]],
     const device GlyphInstance *instances [[buffer(1)]],
-    constant CreatureUniforms &rig [[buffer(2)]]
+    constant CreatureUniforms &rig [[buffer(2)]],
+    const device SurfaceSample *customSamples [[buffer(3)]],
+    const device SurfaceSample *prevCustomSamples [[buffer(4)]]
 ) {
     const float2 quad[6] = { float2(-.5,-.5), float2(.5,-.5), float2(-.5,.5), float2(.5,-.5), float2(.5,.5), float2(-.5,.5) };
     GlyphInstance g = instances[instanceID];
     float t = u.body.x, age = t - g.material.z;
     bool isContour = (g.identity.w & 1u) != 0u;
 
-    Frame f = isContour
-        ? contourChainFrame(u.mode.x, g.material.xy, t, u.mode.w, g.identity.x, u.wordSeeds, u.wordTime1, u.wordTime2, u.wordTime3, u.wordTime4, rig.matrices)
-        : (u.mode.x >= 13
-            ? creatureFrame(u.mode.x, g.material.xy, g.identity.x, rig.currentPhase, rig.matrices)
-            : surface(u.mode.x, g.material.xy, t, u.mode.w, g.identity.x, u.wordSeeds, u.wordTime1, u.wordTime2, u.wordTime3, u.wordTime4));
+    Frame f;
+    if (u.meshFlags.x != 0u && u.meshFlags.y > 0u) {
+        uint sidx = (g.identity.x * 73u + (isContour ? 17u : 0u)) % u.meshFlags.y;
+        SurfaceSample s = customSamples[sidx];
+        float3 breath = s.position.xyz * (1.0 + 0.015 * sin(t * 1.1 + g.material.w));
+        f = { breath, s.tangentU.xyz, s.tangentV.xyz };
+    } else {
+        f = isContour
+            ? contourChainFrame(u.mode.x, g.material.xy, t, u.mode.w, g.identity.x, u.wordSeeds, u.wordTime1, u.wordTime2, u.wordTime3, u.wordTime4, rig.matrices)
+            : (u.mode.x >= 13
+                ? creatureFrame(u.mode.x, g.material.xy, g.identity.x, rig.currentPhase, rig.matrices)
+                : surface(u.mode.x, g.material.xy, t, u.mode.w, g.identity.x, u.wordSeeds, u.wordTime1, u.wordTime2, u.wordTime3, u.wordTime4));
+    }
     f = normalizeFrame(f);
 
     float blend = smoothstep(0.0, 1.6, t - u.params.z);
-    float3 center = f.p * u.body.z * (u.mode.x == 0 ? 1.2 : 1.0);
-    if (blend < 1.0 && u.mode.x != u.mode.y) {
-        Frame pf = u.mode.y >= 13
-            ? creatureFrame(u.mode.y, g.material.xy, g.identity.x, rig.previousPhase, rig.matrices + 9)
-            : surface(u.mode.y, g.material.xy, u.params.z, u.mode.w, g.identity.x, u.previousWordSeeds, u.previousWordTime1, u.previousWordTime2, u.previousWordTime3, u.previousWordTime4);
-        center = mix(pf.p * u.body.z * (u.mode.y == 0 ? 1.2 : 1.0), center, blend);
+    float3 center = f.p * u.body.z * ((u.meshFlags.x == 0u && u.mode.x == 0u) ? 1.2 : 1.0);
+    if (blend < 1.0 && (u.meshFlags.x != u.meshFlags.z || u.meshFlags.x == 1u || u.mode.x != u.mode.y)) {
+        float3 prevCenter;
+        if (u.meshFlags.z != 0u && u.meshFlags.w > 0u) {
+            uint pidx = (g.identity.x * 73u + (isContour ? 17u : 0u)) % u.meshFlags.w;
+            prevCenter = prevCustomSamples[pidx].position.xyz * u.body.z;
+        } else {
+            Frame pf = u.mode.y >= 13
+                ? creatureFrame(u.mode.y, g.material.xy, g.identity.x, rig.previousPhase, rig.matrices + 9)
+                : surface(u.mode.y, g.material.xy, u.params.z, u.mode.w, g.identity.x, u.previousWordSeeds, u.previousWordTime1, u.previousWordTime2, u.previousWordTime3, u.previousWordTime4);
+            prevCenter = pf.p * u.body.z * (u.mode.y == 0 ? 1.2 : 1.0);
+        }
+        center = mix(prevCenter, center, blend);
     }
     if (u.mode.z == 1) center = float3(.018 * sin(t * 1.3), .024 * sin(t * .9), .012 * sin(t));
 

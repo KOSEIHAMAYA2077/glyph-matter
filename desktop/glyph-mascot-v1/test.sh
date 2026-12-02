@@ -18,6 +18,8 @@ mkdir -p "$VERIFY_DIR"
   "$SCRIPT_DIR/Sources/AmbientWatcher.swift" \
   "$SCRIPT_DIR/Sources/GlobalEnterBridge.swift" \
   "$SCRIPT_DIR/Sources/MascotSound.swift" \
+  "$SCRIPT_DIR/Sources/ProceduralSDFModeler.swift" \
+  "$SCRIPT_DIR/Sources/VertexModelerClient.swift" \
   "$SCRIPT_DIR/Sources/MascotRenderer.swift" \
   "$SCRIPT_DIR/Tests/MascotTests.swift" \
   -o "$TEST_BIN"
@@ -30,7 +32,7 @@ fi
 
 "$APP_BIN" --verify-png "$VERIFY_DIR"
 
-for name in jellyfish-transparent.png jellyfish-on-light.png bird-on-dark.png butterfly-on-light.png jellyfish-mincho.png specimen-card.png; do
+for name in jellyfish-transparent.png jellyfish-on-light.png bird-on-dark.png butterfly-on-light.png jellyfish-mincho.png specimen-card.png coffee-cup-sdf.png cat-sdf.png; do
   path="$VERIFY_DIR/$name"
   if [[ ! -s "$path" ]]; then
     echo "Missing or empty PNG: $path" >&2

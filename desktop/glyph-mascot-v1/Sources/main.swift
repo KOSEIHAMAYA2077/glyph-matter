@@ -109,6 +109,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var statusItem: NSStatusItem!
     var renderer: MascotRenderer!
     var soundEngine = MascotSoundEngine()
+    var vertexClient = VertexModelerClient()
     var association = AmbientAssociationEngine(initialShape: .jellyfish, initialInk: .cyan)
     var watcher: FileDeltaWatcher?
     var enterBridge = GlobalEnterBridge()
@@ -117,7 +118,20 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var clickThrough = false
     var eatenTodayCount: Int = 0
     var visitedShapes: Set<MetalShape> = [.jellyfish]
-    var currentSize: CGFloat = 460
+    var visitedMotifs: Set<String> = ["クラゲ"]
+    var currentSize: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: "mascotWindowSize")
+        return saved >= 220 ? CGFloat(min(620, max(220, saved))) : 380
+    }()
+    var glyphScale: Float = {
+        let saved = UserDefaults.standard.double(forKey: "mascotGlyphScale")
+        return saved >= 0.4 ? Float(min(1.5, max(0.65, saved))) : 0.95
+    }()
+    var sizePanel: NSPanel?
+    var windowSizeSlider: NSSlider?
+    var windowSizeLabel: NSTextField?
+    var glyphScaleSlider: NSSlider?
+    var glyphScaleLabel: NSTextField?
 
     let arguments: [String]
 
@@ -220,7 +234,26 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 eatenToday: 128,
                 visitedShapes: [.jellyfish, .bird, .butterfly]
             )
-            print("Exported 6 GPU verification PNGs to \(outputDir.path)")
+
+            if let coffee = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[0]) {
+                r.setFontStyle(.gothic)
+                r.applyCustomModel(coffee)
+                r.switchedAt = -100
+                r.style = .smokeAccent
+                r.turnX = 0.20
+                r.turnY = -0.35
+                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-sdf.png"), backdropRGB: (0.07, 0.09, 0.13))
+            }
+            if let cat = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[1]) {
+                r.setFontStyle(.mincho)
+                r.applyCustomModel(cat)
+                r.switchedAt = -100
+                r.style = .designAhWhiteRim
+                r.turnX = 0.10
+                r.turnY = -0.24
+                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("cat-sdf.png"), backdropRGB: (0.07, 0.09, 0.13))
+            }
+            print("Exported 8 GPU verification PNGs to \(outputDir.path)")
             NSApp.terminate(nil)
         } catch {
             fputs("Headless verification failed: \(error)\n", stderr)
@@ -346,6 +379,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             renderer = try MascotRenderer(view: canvas, matter: matter, shaderURL: shaderURL)
             renderer.style = .smokeAccent
             renderer.accentInk = .cyan
+            renderer.glyphScaleMultiplier = glyphScale
             renderer.onSleepStateChanged = { [weak self] sleeping in
                 DispatchQueue.main.async {
                     self?.sleepBadge.isHidden = !sleeping
@@ -431,17 +465,30 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         menu.addItem(.separator())
 
         // Shapes submenu
-        let shapeRoot = NSMenuItem(title: "形を選ぶ (\(renderer?.matter.state.shape.label ?? "クラゲ"))", action: nil, keyEquivalent: "")
+        let shapeRoot = NSMenuItem(title: "形を選ぶ (\(renderer?.currentMotifLabel ?? "クラゲ"))", action: nil, keyEquivalent: "")
         let shapeMenu = NSMenu()
         for shape in MetalShape.allCases {
             let item = NSMenuItem(title: shape.label, action: #selector(selectShape(_:)), keyEquivalent: "")
             item.tag = shape.rawValue
             item.target = self
-            item.state = (renderer?.matter.state.shape == shape) ? .on : .off
+            item.state = (renderer?.isCustomMeshActive != true && renderer?.matter.state.shape == shape) ? .on : .off
             shapeMenu.addItem(item)
         }
         shapeRoot.submenu = shapeMenu
         menu.addItem(shapeRoot)
+
+        // Built-in local 3D SDF showcase models
+        let sdfRoot = NSMenuItem(title: "サンプル3D造形を試す (ローカルSDF)", action: nil, keyEquivalent: "")
+        let sdfMenu = NSMenu()
+        for (idx, bp) in ProceduralSDFModeler.builtinBlueprints.enumerated() {
+            let item = NSMenuItem(title: bp.motif, action: #selector(selectBuiltinSDF(_:)), keyEquivalent: "")
+            item.tag = idx
+            item.target = self
+            item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == bp.motif) ? .on : .off
+            sdfMenu.addItem(item)
+        }
+        sdfRoot.submenu = sdfMenu
+        menu.addItem(sdfRoot)
 
         // Visual style submenu
         let styleRoot = NSMenuItem(title: "見た目スタイル", action: nil, keyEquivalent: "")
@@ -469,20 +516,36 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         fontRoot.submenu = fontMenu
         menu.addItem(fontRoot)
 
-        // Size submenu
-        let sizeRoot = NSMenuItem(title: "ウィンドウサイズ", action: nil, keyEquivalent: "")
+        // Size submenu + stepless HUD
+        let sizeRoot = NSMenuItem(title: "サイズ (\(Int(currentSize))px)", action: nil, keyEquivalent: "")
         let sizeMenu = NSMenu()
-        for (label, size) in [("小 (340)", 340), ("中 (460)", 460), ("大 (600)", 600)] {
+        let hudItem = NSMenuItem(title: "スライダーで無段階調整…", action: #selector(openSizeHUD), keyEquivalent: "")
+        hudItem.target = self
+        sizeMenu.addItem(hudItem)
+        sizeMenu.addItem(.separator())
+        for (label, size) in [("小 (280)", 280), ("中 (380)", 380), ("大 (500)", 500)] {
             let item = NSMenuItem(title: label, action: #selector(selectSize(_:)), keyEquivalent: "")
             item.tag = size
             item.target = self
-            item.state = Int(currentSize) == size ? .on : .off
+            item.state = abs(Int(currentSize) - size) < 12 ? .on : .off
             sizeMenu.addItem(item)
         }
         sizeRoot.submenu = sizeMenu
         menu.addItem(sizeRoot)
 
         menu.addItem(.separator())
+
+        let vertexToggle = NSMenuItem(title: "AI 3Dモデリング (Vertex AI)", action: #selector(toggleVertexModeling), keyEquivalent: "")
+        vertexToggle.target = self
+        vertexToggle.state = (vertexClient.isEnabled && vertexClient.isConfigured) ? .on : .off
+        menu.addItem(vertexToggle)
+
+        let vertexConfigTitle = vertexClient.isConfigured
+            ? "Vertex AI 設定 (設定済み・\(vertexClient.storedModel))…"
+            : "Vertex AI 設定 (APIキー未設定)…"
+        let vertexConfigItem = NSMenuItem(title: vertexConfigTitle, action: #selector(configureVertexAI), keyEquivalent: "")
+        vertexConfigItem.target = self
+        menu.addItem(vertexConfigItem)
 
         let ctItem = NSMenuItem(title: "クリック透過 (背景操作優先)", action: #selector(toggleClickThrough), keyEquivalent: "")
         ctItem.target = self
@@ -604,16 +667,24 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let explicitShape = MetalShape.inText(text)
         let ink = MetalInk.inText(text) ?? assoc.ink
         let previousShape = renderer.matter.state.shape
+        let wasCustom = renderer.isCustomMeshActive
         let res = renderer.matter.add(text, repeatCount: repeats, ink: ink)
+
+        let offlineSDF = (explicitShape == nil) ? ProceduralSDFModeler.matchBuiltinBlueprint(for: text) : nil
+        let willUseRemoteAI = vertexClient.isEnabled && vertexClient.isConfigured && explicitShape == nil
+
         if let explicitShape {
             association.setManualShape(explicitShape, now: renderer.matter.state.time)
             renderer.accentInk = ink
             renderer.changeShape(explicitShape)
-        } else if assoc.switched {
+        } else if !willUseRemoteAI, let offlineSDF {
+            sculptBlueprintInBackground(offlineSDF, statusTag: sourceLabel == "input" ? "造形" : "連動")
+        } else if assoc.switched && !willUseRemoteAI {
             renderer.accentInk = assoc.ink
             renderer.changeShape(assoc.shape)
         }
-        let didTransform = renderer.matter.state.shape != previousShape
+
+        let didTransform = (!wasCustom && renderer.matter.state.shape != previousShape) || (wasCustom && !renderer.isCustomMeshActive)
         visitedShapes.insert(renderer.matter.state.shape)
         eatenTodayCount += res.added
         try? renderer.rebuild()
@@ -625,9 +696,51 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         if res.added > 0 {
             let tag = sourceLabel == "scratchpad" ? "連動" : (sourceLabel == "input" ? "追加" : sourceLabel)
-            flashStatus("\(tag): \(renderer.matter.state.shape.label)")
+            flashStatus("\(tag): \(renderer.currentMotifLabel)")
         }
         refreshStatusMenu()
+
+        if willUseRemoteAI {
+            let isManual = (sourceLabel == "input")
+            vertexClient.requestBlueprint(
+                for: text,
+                bypassCooldown: isManual,
+                onRemoteStart: { [weak self] in
+                    DispatchQueue.main.async { self?.flashStatus("モデリング中…") }
+                },
+                completion: { [weak self] result in
+                    guard let self else { return }
+                    switch result {
+                    case .success(let blueprint):
+                        if let blueprint {
+                            self.sculptBlueprintInBackground(blueprint, statusTag: "造形")
+                        }
+                    case .failure(let err):
+                        if let offlineSDF {
+                            self.sculptBlueprintInBackground(offlineSDF, statusTag: "造形")
+                        } else if isManual {
+                            DispatchQueue.main.async {
+                                self.flashStatus("AI造形エラー: \(err.localizedDescription)")
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    private func sculptBlueprintInBackground(_ blueprint: SDFBlueprint, statusTag: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let model = ProceduralSDFModeler.buildModel(from: blueprint) else { return }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.renderer.applyCustomModel(model)
+                self.visitedMotifs.insert(model.motif)
+                self.soundEngine.playTransform()
+                self.flashStatus("\(statusTag): \(model.motif)")
+                self.refreshStatusMenu()
+            }
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -644,9 +757,75 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         association.setManualShape(shape, now: renderer.matter.state.time)
         renderer.changeShape(shape)
         visitedShapes.insert(shape)
+        visitedMotifs.insert(shape.label)
         renderer.poke()
         soundEngine.playTransform()
         flashStatus(shape.label)
+        refreshStatusMenu()
+    }
+
+    @objc private func selectBuiltinSDF(_ sender: NSMenuItem) {
+        let all = ProceduralSDFModeler.builtinBlueprints
+        guard sender.tag >= 0, sender.tag < all.count else { return }
+        flashStatus("造形中…")
+        sculptBlueprintInBackground(all[sender.tag], statusTag: "サンプル造形")
+    }
+
+    @objc private func toggleVertexModeling() {
+        if !vertexClient.isConfigured {
+            configureVertexAI()
+            return
+        }
+        vertexClient.isEnabled.toggle()
+        flashStatus(vertexClient.isEnabled ? "AI 3Dモデリング ON" : "AI 3Dモデリング OFF")
+        refreshStatusMenu()
+    }
+
+    @objc private func configureVertexAI() {
+        let alert = NSAlert()
+        alert.messageText = "Vertex AI 3Dモデリング設定"
+        alert.informativeText = "Google Cloud Console で作成した Gemini 用 API キーを入力してください。\nキーはこの Mac 内の外部領域（0600権限）にのみ保存され、Git リポジトリには一切保存されません。"
+        alert.addButton(withTitle: "保存して有効化")
+        alert.addButton(withTitle: "キャンセル")
+
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 64))
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+
+        let keyField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        keyField.placeholderString = vertexClient.isConfigured ? "（保存済み・変更する場合のみ入力）" : "APIキーを貼り付け…"
+
+        let modelRow = NSStackView()
+        modelRow.orientation = .horizontal
+        modelRow.spacing = 8
+        let modelLabel = NSTextField(labelWithString: "モデル:")
+        let modelPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 24), pullsDown: false)
+        let choices = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+        modelPopup.addItems(withTitles: choices)
+        if let idx = choices.firstIndex(of: vertexClient.storedModel) {
+            modelPopup.selectItem(at: idx)
+        }
+        modelRow.addArrangedSubview(modelLabel)
+        modelRow.addArrangedSubview(modelPopup)
+
+        stack.addArrangedSubview(keyField)
+        stack.addArrangedSubview(modelRow)
+        alert.accessoryView = stack
+
+        NSApp.activate(ignoringOtherApps: true)
+        let resp = alert.runModal()
+        guard resp == .alertFirstButtonReturn else { return }
+
+        let entered = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosenModel = modelPopup.titleOfSelectedItem ?? VertexModelerClient.defaultModel
+        vertexClient.saveConfig(apiKey: entered.isEmpty ? nil : entered, model: chosenModel, enabled: true)
+        if vertexClient.isConfigured {
+            soundEngine.playTransform()
+            flashStatus("Vertex AI 有効化 (\(chosenModel))")
+        } else {
+            flashStatus("APIキーが空です")
+        }
         refreshStatusMenu()
     }
 
@@ -692,7 +871,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         panel.allowedContentTypes = [.png]
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyyMMdd-HHmm"
-        panel.nameFieldStringValue = "glyph-specimen-\(String(describing: renderer.matter.state.shape))-\(fmt.string(from: Date())).png"
+        panel.nameFieldStringValue = "glyph-specimen-\(renderer.currentMotifEnglish)-\(fmt.string(from: Date())).png"
         NSApp.activate(ignoringOtherApps: true)
         panel.begin { [weak self] result in
             guard let self, result == .OK, let url = panel.url else { return }
@@ -710,16 +889,98 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
     }
 
-    @objc private func selectSize(_ sender: NSMenuItem) {
-        let next = CGFloat(sender.tag)
-        currentSize = next
+    private func applyPanelSize(_ nextSize: CGFloat) {
+        let clamped = CGFloat(min(620, max(220, nextSize.rounded())))
+        currentSize = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: "mascotWindowSize")
         var f = panel.frame
         let centerX = f.midX
         let minY = f.minY
-        f = NSRect(x: centerX - next / 2, y: minY, width: next, height: next)
+        f = NSRect(x: centerX - clamped / 2, y: minY, width: clamped, height: clamped)
         panel.setFrame(f, display: true)
         renderer.resize()
+        windowSizeSlider?.doubleValue = Double(clamped)
+        windowSizeLabel?.stringValue = "\(Int(clamped)) px"
+    }
+
+    @objc private func selectSize(_ sender: NSMenuItem) {
+        applyPanelSize(CGFloat(sender.tag))
         refreshStatusMenu()
+    }
+
+    @objc private func openSizeHUD() {
+        if let sp = sizePanel {
+            sp.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let sp = NSPanel(
+            contentRect: NSRect(x: panel.frame.minX, y: max(40, panel.frame.minY - 126), width: 290, height: 118),
+            styleMask: [.titled, .closable, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        sp.title = "サイズ無段階調整"
+        sp.level = .floating
+        sp.isReleasedWhenClosed = false
+
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 290, height: 118))
+
+        let wTitle = NSTextField(labelWithString: "ウィンドウ:")
+        wTitle.font = .systemFont(ofSize: 12)
+        wTitle.frame = NSRect(x: 14, y: 76, width: 76, height: 18)
+
+        let wVal = NSTextField(labelWithString: "\(Int(currentSize)) px")
+        wVal.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        wVal.alignment = .right
+        wVal.frame = NSRect(x: 222, y: 76, width: 54, height: 18)
+
+        let wSlider = NSSlider(value: Double(currentSize), minValue: 220, maxValue: 620, target: self, action: #selector(windowSizeSliderChanged(_:)))
+        wSlider.isContinuous = true
+        wSlider.frame = NSRect(x: 92, y: 74, width: 126, height: 22)
+
+        let gTitle = NSTextField(labelWithString: "文字サイズ:")
+        gTitle.font = .systemFont(ofSize: 12)
+        gTitle.frame = NSRect(x: 14, y: 34, width: 76, height: 18)
+
+        let gVal = NSTextField(labelWithString: "\(Int((glyphScale * 100).rounded()))%")
+        gVal.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        gVal.alignment = .right
+        gVal.frame = NSRect(x: 222, y: 34, width: 54, height: 18)
+
+        let gSlider = NSSlider(value: Double(glyphScale), minValue: 0.65, maxValue: 1.50, target: self, action: #selector(glyphScaleSliderChanged(_:)))
+        gSlider.isContinuous = true
+        gSlider.frame = NSRect(x: 92, y: 32, width: 126, height: 22)
+
+        root.addSubview(wTitle)
+        root.addSubview(wSlider)
+        root.addSubview(wVal)
+        root.addSubview(gTitle)
+        root.addSubview(gSlider)
+        sp.contentView = root
+
+        windowSizeSlider = wSlider
+        windowSizeLabel = wVal
+        glyphScaleSlider = gSlider
+        glyphScaleLabel = gVal
+        sizePanel = sp
+
+        NSApp.activate(ignoringOtherApps: true)
+        sp.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func windowSizeSliderChanged(_ sender: NSSlider) {
+        applyPanelSize(CGFloat(sender.doubleValue))
+        refreshStatusMenu()
+    }
+
+    @objc private func glyphScaleSliderChanged(_ sender: NSSlider) {
+        let next = Float(min(1.50, max(0.65, sender.doubleValue)))
+        glyphScale = next
+        UserDefaults.standard.set(Double(next), forKey: "mascotGlyphScale")
+        renderer.glyphScaleMultiplier = next
+        glyphScaleLabel?.stringValue = "\(Int((next * 100).rounded()))%"
+        if renderer.paused && !renderer.hidden { canvas.draw() }
     }
 
     @objc private func toggleClickThrough() {

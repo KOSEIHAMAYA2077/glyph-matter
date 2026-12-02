@@ -1,5 +1,6 @@
 import CoreText
 import Foundation
+import simd
 
 func assertTrue(_ cond: Bool, _ msg: String) {
     if !cond {
@@ -62,6 +63,45 @@ enum MascotTestRunner {
         assertTrue(tone.count == expectedCount, "synthesized sample count matches duration")
         let maxAbs = tone.map { abs($0) }.max() ?? 0
         assertTrue(maxAbs > 0.05 && maxAbs <= 1.0, "synthesized tone amplitude stays in valid normalized bounds")
+
+        // 6. Procedural SDF Surface Nets Modeler & Vertex JSON parser
+        assertTrue(ProceduralSDFModeler.builtinBlueprints.count == 4, "four builtin SDF showcase blueprints defined")
+        for bp in ProceduralSDFModeler.builtinBlueprints {
+            guard let model = ProceduralSDFModeler.buildModel(from: bp) else {
+                assertTrue(false, "failed to mesh SDF blueprint \(bp.englishName)")
+                return
+            }
+            assertTrue(model.vertices.count >= 300, "mesh vertex count sufficient for \(bp.englishName)")
+            assertTrue(model.samples.count == ProceduralSDFModeler.sampleTargetCount, "surface sample count matches target for \(bp.englishName)")
+            var maxRad: Float = 0
+            for v in model.vertices {
+                let p = SIMD3<Float>(v.position.x, v.position.y, v.position.z)
+                assertTrue(p.x.isFinite && p.y.isFinite && p.z.isFinite, "mesh vertex finite for \(bp.englishName)")
+                maxRad = max(maxRad, simd_length(p))
+            }
+            assertTrue(maxRad >= 1.1 && maxRad <= 1.5, "mesh normalized radius within bounds for \(bp.englishName): \(maxRad)")
+        }
+
+        assertTrue(ProceduralSDFModeler.matchBuiltinBlueprint(for: "コーヒー飲みたい")?.motif == "コーヒーカップ", "offline SDF keyword matches coffee")
+        assertTrue(ProceduralSDFModeler.matchBuiltinBlueprint(for: "猫が丸くなってる")?.motif == "猫", "offline SDF keyword matches cat")
+
+        let fencedJSON = """
+        ```json
+        {"motif":"テストカップ","englishName":"test_cup","accentInk":"cyan","skip":false,"primitives":[{"kind":"cylinder","op":"union","pos":[0,0,0],"size":[0.5,0.5]}]}
+        ```
+        """
+        guard let parsed = try? VertexModelerClient.parseBlueprintJSON(fencedJSON) else {
+            assertTrue(false, "VertexModelerClient should parse fenced JSON")
+            return
+        }
+        assertTrue(parsed.motif == "テストカップ" && parsed.primitives.count == 1, "parsed motif & primitive count")
+
+        let skipJSON = #"{"motif":"","englishName":"none","primitives":[],"skip":true}"#
+        guard let parsedSkip = try? VertexModelerClient.parseBlueprintJSON(skipJSON) else {
+            assertTrue(false, "VertexModelerClient should parse skip JSON")
+            return
+        }
+        assertTrue(parsedSkip.skip == true, "skip flag decoded")
 
         print("Mascot Swift unit tests passed!")
     }

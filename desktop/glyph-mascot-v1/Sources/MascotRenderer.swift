@@ -77,6 +77,7 @@ struct MascotUniforms {
     var styleParams: SIMD4<Float> = [0, 0, 28, 18]
     var accentColor: SIMD4<Float> = [0.22, 0.88, 1.0, 1.0]
     var juiceParams: SIMD4<Float> = .zero
+    var meshFlags: SIMD4<UInt32> = .zero
 }
 
 final class MascotAtlas {
@@ -164,6 +165,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     let queue: MTLCommandQueue
     let library: MTLLibrary
     let silhouettePipeline: MTLRenderPipelineState
+    let meshSilhouettePipeline: MTLRenderPipelineState
     let glyphPipeline: MTLRenderPipelineState
     let depthWriteState: MTLDepthStencilState
     let depthReadState: MTLDepthStencilState
@@ -173,6 +175,18 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var instanceBuffer: MTLBuffer!
     var partBuffer: MTLBuffer!
     var partCount: Int = 1
+    var customModel: SculptedMeshModel?
+    var customVertexBuffer: MTLBuffer?
+    var customVertexCount: Int = 0
+    var customSampleBuffer: MTLBuffer
+    var prevCustomSampleBuffer: MTLBuffer
+    var customSampleCount: UInt32 = 0
+    var prevCustomSampleCount: UInt32 = 0
+    var isCustomMeshActive: Bool = false
+    var wasCustomMeshActive: Bool = false
+    var glyphScaleMultiplier: Float = 1.0
+    var currentMotifLabel: String { isCustomMeshActive ? (customModel?.motif ?? matter.state.shape.label) : matter.state.shape.label }
+    var currentMotifEnglish: String { isCustomMeshActive ? (customModel?.englishName ?? String(describing: matter.state.shape)) : String(describing: matter.state.shape) }
     var displayed: [MetalGlyph] = []
     var previousShape: MetalShape
     var switchedAt = -100.0
@@ -222,6 +236,20 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         silDesc.depthAttachmentPixelFormat = .depth32Float
         self.silhouettePipeline = try device.makeRenderPipelineState(descriptor: silDesc)
 
+        let meshSilDesc = MTLRenderPipelineDescriptor()
+        meshSilDesc.vertexFunction = library.makeFunction(name: "meshSilhouetteVertex")
+        meshSilDesc.fragmentFunction = library.makeFunction(name: "silhouetteFragment")
+        meshSilDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        meshSilDesc.colorAttachments[0].isBlendingEnabled = true
+        meshSilDesc.colorAttachments[0].rgbBlendOperation = .add
+        meshSilDesc.colorAttachments[0].alphaBlendOperation = .add
+        meshSilDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        meshSilDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        meshSilDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        meshSilDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        meshSilDesc.depthAttachmentPixelFormat = .depth32Float
+        self.meshSilhouettePipeline = try device.makeRenderPipelineState(descriptor: meshSilDesc)
+
         let glyphDesc = MTLRenderPipelineDescriptor()
         glyphDesc.vertexFunction = library.makeFunction(name: "glyphVertex")
         glyphDesc.fragmentFunction = library.makeFunction(name: "glyphFragment")
@@ -255,6 +283,13 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         self.matter = matter
         self.previousShape = matter.state.shape
         self.atlas = MascotAtlas(device: device)
+        let dummyStride = MemoryLayout<MascotSurfaceSample>.stride
+        guard let dummySampleA = device.makeBuffer(length: dummyStride, options: .storageModeShared),
+              let dummySampleB = device.makeBuffer(length: dummyStride, options: .storageModeShared) else {
+            throw MetalLabError.bufferFailure
+        }
+        self.customSampleBuffer = dummySampleA
+        self.prevCustomSampleBuffer = dummySampleB
         super.init()
 
         if let view {
@@ -345,11 +380,42 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
 
     func changeShape(_ shape: MetalShape) {
         wakeUp()
-        guard shape != matter.state.shape else { return }
+        guard shape != matter.state.shape || isCustomMeshActive else { return }
+        wasCustomMeshActive = isCustomMeshActive
+        prevCustomSampleBuffer = customSampleBuffer
+        prevCustomSampleCount = customSampleCount
+        isCustomMeshActive = false
         previousShape = matter.state.shape
         switchedAt = matter.state.time
         matter.state.shape = shape
         rebuildPartBuffer()
+        if paused && !hidden { view?.draw() }
+    }
+
+    func applyCustomModel(_ model: SculptedMeshModel) {
+        wakeUp()
+        guard !model.vertices.isEmpty, !model.samples.isEmpty else { return }
+        let nextVerts = model.vertices.withUnsafeBytes { bytes in
+            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+        }
+        let nextSamples = model.samples.withUnsafeBytes { bytes in
+            device.makeBuffer(bytes: bytes.baseAddress!, length: bytes.count, options: .storageModeShared)
+        }
+        guard let nextVerts, let nextSamples else { return }
+
+        wasCustomMeshActive = isCustomMeshActive
+        prevCustomSampleBuffer = customSampleBuffer
+        prevCustomSampleCount = customSampleCount
+        previousShape = matter.state.shape
+
+        customModel = model
+        customVertexBuffer = nextVerts
+        customVertexCount = model.vertices.count
+        customSampleBuffer = nextSamples
+        customSampleCount = UInt32(model.samples.count)
+        isCustomMeshActive = true
+        accentInk = model.accentInk
+        switchedAt = matter.state.time
         if paused && !hidden { view?.draw() }
     }
 
@@ -461,7 +527,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         translation.columns.3.z = -distance
         let density = min(1, max(0, (log2(Float(max(1, n))) - 4) / 5))
         let alignment = 0.98 * density * density * (3 - 2 * density)
-        let baseSize = max(0.115, 0.235 / pow(max(1, Float(n) / 80), 0.08))
+        let baseSize = max(0.115, 0.235 / pow(max(1, Float(n) / 80), 0.08)) * glyphScaleMultiplier
         let projectionScale = max(1, height) / (2 * tan(Float.pi * 43 / 360))
         let size = baseSize + (104 * distance / projectionScale / scale - baseSize) * renderedSeedFocus
         let word = metalWordPhases(time: matter.state.time, seed: matter.state.seed)
@@ -477,7 +543,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             previousWordSeeds: previousWord.a, previousWordTime1: previousWord.b, previousWordTime2: previousWord.c, previousWordTime3: previousWord.d, previousWordTime4: previousWord.e,
             styleParams: [Float(style.rawValue), pokeBoost, Float(Self.gridCols), Float(Self.gridRows)],
             accentColor: [acc.x, acc.y, acc.z, 1],
-            juiceParams: [feedBoost, sleepFactor, petJoy, 0]
+            juiceParams: [feedBoost, sleepFactor, petJoy, 0],
+            meshFlags: [isCustomMeshActive ? 1 : 0, customSampleCount, wasCustomMeshActive ? 1 : 0, prevCustomSampleCount]
         )
         let rigUniforms = creatureBank.uniforms(
             shape: matter.state.shape, previous: previousShape,
@@ -492,14 +559,23 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         encoder.label = "Mascot 2-Pass Silhouette & Glyphs"
         encoder.setCullMode(.none)
 
-        if style != .glyphsOnly, let partBuffer, partCount > 0 {
-            encoder.setRenderPipelineState(silhouettePipeline)
-            encoder.setDepthStencilState(depthWriteState)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-            encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
-            encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
-            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.gridCols * Self.gridRows * 6, instanceCount: partCount)
+        if style != .glyphsOnly {
+            if isCustomMeshActive, let customVertexBuffer, customVertexCount > 0 {
+                encoder.setRenderPipelineState(meshSilhouettePipeline)
+                encoder.setDepthStencilState(depthWriteState)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.setVertexBuffer(customVertexBuffer, offset: 0, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: customVertexCount)
+            } else if let partBuffer, partCount > 0 {
+                encoder.setRenderPipelineState(silhouettePipeline)
+                encoder.setDepthStencilState(depthWriteState)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
+                encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.gridCols * Self.gridRows * 6, instanceCount: partCount)
+            }
         }
 
         encoder.setRenderPipelineState(glyphPipeline)
@@ -507,6 +583,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
         encoder.setVertexBuffer(instanceBuffer, offset: 0, index: 1)
         encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
+        encoder.setVertexBuffer(customSampleBuffer, offset: 0, index: 3)
+        encoder.setVertexBuffer(prevCustomSampleBuffer, offset: 0, index: 4)
         encoder.setFragmentTexture(atlas.texture, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: displayed.count)
         encoder.endEncoding()
@@ -708,15 +786,15 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let fmt = DateFormatter()
         fmt.dateFormat = "yyyy-MM-dd HH:mm"
         let stamp = fmt.string(from: Date())
-        let shapeNo = String(format: "%02d", matter.state.shape.rawValue + 1)
+        let shapeNo = isCustomMeshActive ? "SDF" : String(format: "%02d", matter.state.shape.rawValue + 1)
 
         // Top metadata bar (CGContext y=0 is bottom)
-        drawText("GLYPH MATTER // SPECIMEN NO.\(shapeNo)", CGPoint(x: 72, y: 1244), 22, false, NSColor(white: 0.88, alpha: 0.9))
+        drawText("GLYPH MATTER // SPECIMEN \(shapeNo)", CGPoint(x: 72, y: 1244), 22, false, NSColor(white: 0.88, alpha: 0.9))
         drawText(stamp, CGPoint(x: 785, y: 1244), 20, false, NSColor(white: 0.65, alpha: 0.85))
 
         // Main Japanese + English creature title
         let titleColor = NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
-        drawText("\(matter.state.shape.label)  —  \(String(describing: matter.state.shape).uppercased())", CGPoint(x: 100, y: 222), 46, true, titleColor)
+        drawText("\(currentMotifLabel)  —  \(currentMotifEnglish.uppercased())", CGPoint(x: 100, y: 222), 46, true, titleColor)
 
         // Subtitle: Font + Style
         let subColor = NSColor(calibratedRed: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 0.92)

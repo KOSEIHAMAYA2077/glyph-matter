@@ -21,6 +21,8 @@ mkdir -p "$APP_OUT/Contents/MacOS" "$APP_OUT/Contents/Resources"
   "$SCRIPT_DIR/Sources/AmbientWatcher.swift" \
   "$SCRIPT_DIR/Sources/GlobalEnterBridge.swift" \
   "$SCRIPT_DIR/Sources/MascotSound.swift" \
+  "$SCRIPT_DIR/Sources/ProceduralSDFModeler.swift" \
+  "$SCRIPT_DIR/Sources/VertexModelerClient.swift" \
   "$SCRIPT_DIR/Sources/MascotRenderer.swift" \
   "$SCRIPT_DIR/Sources/main.swift" \
   -o "$APP_OUT/Contents/MacOS/GlyphMatterMascot"
