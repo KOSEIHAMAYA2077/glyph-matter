@@ -77,7 +77,7 @@
 - **プリミティブ事前コンパイル & 全コア並列 SDF メッシャー (`ProceduralSDFModeler.swift`)**:
   - `compile(_:)` で文字列分岐・逆回転行列計算をメッシュ化前の 1 回に集約し、`DispatchQueue.concurrentPerform` で `41^3` グリッド評価と頂点法線・4点 SDF AO 焼き込みを全 CPU コアへ並列化。
 
-## 10. 高表現力 SDF 文法・64³疎グリッド＋Newtonスナップ・斜めポーズ & 文字の天候パーティクル (現在)
+## 10. 高表現力 SDF 文法・64³疎グリッド＋Newtonスナップ・斜めポーズ & 文字の天候パーティクル
 - 単なる箱・球の組み合わせによるローポリ感を脱却し、傘や流星などが生き生きとした斜めの角度や降り注ぐ天候文字を纏えるよう造形エンジンとシェーダを拡張。
 - **高表現力 SDF 文法 (`ProceduralSDFModeler.swift`, `VertexModelerClient.swift`)**:
   - **回転体 (`lv` / `lathe`)**・**3Dベジェ曲線チューブ (`tb` / `tube`)**・**三角柱/切妻屋根 (`pr` / `prism`)** を新設し、器・傘のドーム・猫のしなやかな尻尾・J字柄・建物の屋根を滑らかに造形。
@@ -87,6 +87,21 @@
 - **動的斜めポーズ (`poseRot` / `pr`) & 文字の天候パーティクル (`atmosphere` / `at`, `MascotGlyphs.metal`)**:
   - 造形全体の傾きを指定できる `poseRot`（傾いた傘・急降下する流星・斜めのペン等）を導入。
   - 全体の約14%の文字列粒子が `rain` / `snow` / `meteor` / `petals` / `steam` として周囲を舞う天候演出を追加。
+
+## 11. 直接ドラッグ360°慣性回転・Depth Pre-Pass による破片模様解消・見切れ防止・Fast Gate 安定化 (現在)
+- 第九章（雨の傘）・第十章（流星）の実機評価で見つかった操作性・描画アーティファクト・見切れ・Fast Gate 途中失敗の4課題をまとめて解消。
+- **直接ドラッグ 360° 慣性回転 (`main.swift`, `MascotRenderer.swift`)**:
+  - マスコット上の通常ドラッグを「ウィンドウ移動」から「3D 回転」へ入れ替え、移動は `Option+ドラッグ`（または `Command+ドラッグ`）に変更（メニュー下部にも操作ヒントを追加）。
+  - 指を離した後の滑らかな慣性減衰（`orbitVelY`/`orbitVelX`）を導入し、ドラッグ中〜慣性回転中は 60fps で追従。
+  - 手動回転後 8 秒間は自動の左右揺れ（`spinPhase` / `autoSwayTime`）を一時停止して見たい角度でピタッと止まり、上下ピッチ角（`turnX`）の制限を外して真上・真下を含む 360° 観察が可能に。
+- **2パス Depth Pre-Pass による白い破片模様の根絶 (`MascotRenderer.swift`)**:
+  - 半透明シルエットを 1 パスで描く際に発生していた内部面重なり・Zソート破片を、先に `depthOnlyMeshPipeline` / `depthOnlySilhouettePipeline` で深度のみ確定し、続くカラーパスを `depthReadState`（`.lessEqual` / 深度書込 OFF）で最前面ピクセルだけを 1 回だけシェーディングする 2 パス方式へ変更。
+- **カメラ初期倍率と見切れ防止フレーミング (`MascotRenderer.swift`, `CameraFraming.swift`)**:
+  - 初期 `zoom` を `0.78` から `1.0` に正し、カスタム SDF 造形（および天候パーティクル付き造形）用のバウンディング球安全距離 `minimumDistanceForRadius` を適用して傾いた傘や流星の端が枠外へ見切れないよう修正。
+- **暗色背景でのシルエット視認性向上 (`MascotGlyphs.metal`)**:
+  - 2パス Depth Pre-Pass で二重加算がなくなったことを受け、暗色壁紙上のスモークド・オブシディアン不透明度を `0.46〜0.62`（リム部最大 `0.78`）へ引き上げ、立体陰影の読みやすさと前面文字のコントラストを両立。
+- **Fast Gate のトークン上限・タイムアウト安定化 (`VertexModelerClient.swift`)**:
+  - `performAmbientFastGate` の `maxOutputTokens` を `256` から `1024`、`timeoutInterval` を `12.0s` から `20.0s` へ引き上げ、思考トークン消費による `MAX_TOKENS` JSON 切断・12秒打ち切りフォールバックを解消し、万一の失敗時はメタデータを `fast_gate_parse_error` へ記録。
 
 ---
 

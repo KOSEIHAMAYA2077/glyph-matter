@@ -53,6 +53,8 @@ final class VertexModelerClient {
     static let fastFallbackModel = "gemini-3.8-flash"
     static let ambientHedgeDelaySeconds: TimeInterval = 22.0
     static let manualHedgeDelaySeconds: TimeInterval = 18.0
+    static let fastGateMaxOutputTokens: Int = 1024
+    static let fastGateTimeoutSeconds: TimeInterval = 20.0
     static let supportedModels = [
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
@@ -511,7 +513,7 @@ final class VertexModelerClient {
             "contents": [["role": "user", "parts": [["text": gatePrompt]]]],
             "generationConfig": [
                 "temperature": 0.25,
-                "maxOutputTokens": 256,
+                "maxOutputTokens": Self.fastGateMaxOutputTokens,
                 "responseMimeType": "application/json",
             ]
         ]
@@ -519,7 +521,7 @@ final class VertexModelerClient {
             completion(.failure(VertexModelerError.invalidResponse))
             return
         }
-        var req = URLRequest(url: url, timeoutInterval: 12.0)
+        var req = URLRequest(url: url, timeoutInterval: Self.fastGateTimeoutSeconds)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
@@ -554,6 +556,15 @@ final class VertexModelerClient {
                 }
                 completion(.success(gate))
             } catch {
+                let meta = Self.extractResponseMeta(from: data)
+                AmbientDiagnosticLogger.log(event: "fast_gate_parse_error", fields: [
+                    "model": gateModel,
+                    "finishReason": meta.finishReason ?? "unknown",
+                    "thoughtTokens": meta.thoughtTokens ?? -1,
+                    "outputTokens": meta.outputTokens ?? -1,
+                    "latencyMs": latencyMs,
+                    "error": error.localizedDescription
+                ])
                 completion(.failure(error))
             }
         }.resume()

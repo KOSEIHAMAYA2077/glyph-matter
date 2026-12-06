@@ -11,14 +11,19 @@ final class MascotCanvas: MTKView {
     var onPoke: (() -> Void)?
     var onPet: ((Float, Float) -> Void)?
     var onDoubleClick: (() -> Void)?
+    var onOrbitBegin: (() -> Void)?
     var onOrbit: ((Float, Float) -> Void)?
+    var onOrbitEnd: ((Float, Float) -> Void)?
     var onZoom: ((Float) -> Void)?
     var contextMenuProvider: (() -> NSMenu)?
 
     private var dragStartScreen: NSPoint = .zero
     private var windowStartOrigin: NSPoint = .zero
     private var totalDragDistance: CGFloat = 0
-    private var isOrbiting = false
+    private var isMovingWindow = false
+    private var lastDragTime: TimeInterval = 0
+    private var orbitVelY: Float = 0
+    private var orbitVelX: Float = 0
     private var trackingArea: NSTrackingArea?
     private var lastPetAt: TimeInterval = 0
 
@@ -50,7 +55,13 @@ final class MascotCanvas: MTKView {
         dragStartScreen = NSEvent.mouseLocation
         windowStartOrigin = window?.frame.origin ?? .zero
         totalDragDistance = 0
-        isOrbiting = event.modifierFlags.contains(.option)
+        isMovingWindow = event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command)
+        lastDragTime = ProcessInfo.processInfo.systemUptime
+        orbitVelY = 0
+        orbitVelX = 0
+        if !isMovingWindow {
+            onOrbitBegin?()
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -59,10 +70,19 @@ final class MascotCanvas: MTKView {
         let dy = now.y - dragStartScreen.y
         totalDragDistance = max(totalDragDistance, hypot(dx, dy))
 
-        if isOrbiting || event.modifierFlags.contains(.option) {
-            onOrbit?(Float(event.deltaX) * 0.008, Float(event.deltaY) * 0.008)
-        } else if let win = window {
-            win.setFrameOrigin(NSPoint(x: windowStartOrigin.x + dx, y: windowStartOrigin.y + dy))
+        if isMovingWindow || event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
+            if let win = window {
+                win.setFrameOrigin(NSPoint(x: windowStartOrigin.x + dx, y: windowStartOrigin.y + dy))
+            }
+        } else {
+            let nowTime = ProcessInfo.processInfo.systemUptime
+            let dt = Float(max(0.006, min(0.08, nowTime - lastDragTime)))
+            let dYaw = Float(event.deltaX) * 0.0095
+            let dPitch = Float(event.deltaY) * 0.0095
+            orbitVelY = max(-12.0, min(12.0, orbitVelY * 0.45 + (dYaw / dt) * 0.55))
+            orbitVelX = max(-12.0, min(12.0, orbitVelX * 0.45 + (dPitch / dt) * 0.55))
+            lastDragTime = nowTime
+            onOrbit?(dYaw, dPitch)
         }
     }
 
@@ -72,6 +92,13 @@ final class MascotCanvas: MTKView {
                 onDoubleClick?()
             } else {
                 onPoke?()
+            }
+        } else if !isMovingWindow {
+            let dtSinceDrag = ProcessInfo.processInfo.systemUptime - lastDragTime
+            if dtSinceDrag < 0.12 {
+                onOrbitEnd?(orbitVelY, orbitVelX)
+            } else {
+                onOrbitEnd?(0, 0)
             }
         }
     }
@@ -487,14 +514,18 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             canvas.onDoubleClick = { [weak self] in
                 self?.toggleInputPill()
             }
+            canvas.onOrbitBegin = { [weak self] in
+                self?.renderer?.beginManualOrbit()
+            }
             canvas.onOrbit = { [weak self] dy, dx in
-                guard let r = self?.renderer else { return }
-                r.turnY += dy
-                r.turnX = max(-1.4, min(1.4, r.turnX + dx))
+                self?.renderer?.applyManualOrbit(dy: dy, dx: dx)
+            }
+            canvas.onOrbitEnd = { [weak self] velY, velX in
+                self?.renderer?.endManualOrbit(velY: velY, velX: velX)
             }
             canvas.onZoom = { [weak self] delta in
                 guard let r = self?.renderer else { return }
-                r.zoom = max(0.45, min(2.2, r.zoom * exp(delta)))
+                r.zoom = max(0.55, min(2.2, r.zoom * exp(delta)))
             }
             canvas.contextMenuProvider = { [weak self] in
                 self?.buildMenu() ?? NSMenu()
@@ -806,6 +837,11 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let resetItem = NSMenuItem(title: "リセット (@へ戻す)", action: #selector(resetToSeed), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
+
+        menu.addItem(.separator())
+        let hintItem = NSMenuItem(title: "操作: ドラッグで360°回転 / ⌥ドラッグで移動 / スクロールで拡大縮小", action: nil, keyEquivalent: "")
+        hintItem.isEnabled = false
+        menu.addItem(hintItem)
 
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "終了", action: #selector(quitApp), keyEquivalent: "q")

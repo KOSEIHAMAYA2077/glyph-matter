@@ -460,23 +460,23 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
         float3 warmLit = float3(0.46, 0.44, 0.40);
         float3 shadedBase = mix(coolShadow, warmLit, pow(goochT, 0.9)) * mix(0.45, 1.0, ao);
         shadedBase = mix(shadedBase, float3(0.06, 0.08, 0.13), crease * 0.50);
-        float baseAlpha = clamp(mix(0.05, 0.16, (1.0 - goochT) * 0.65 + (1.0 - ao) * 0.55) + crease * 0.12, 0.05, 0.28);
+        float baseAlpha = clamp(mix(0.14, 0.30, (1.0 - goochT) * 0.60 + (1.0 - ao) * 0.50) + crease * 0.10, 0.14, 0.38);
         float3 rimCol = mix(float3(0.08, 0.10, 0.14), u.accentColor.rgb * 0.65, u.juiceParams.z * 0.55);
         float3 col = mix(shadedBase, rimCol, rimFactor);
-        float alpha = mix(baseAlpha, 0.46, rimFactor) * sleepDim * veilFade;
+        float alpha = mix(baseAlpha, 0.52, rimFactor) * sleepDim * veilFade;
         return float4(col, alpha);
     }
 
     // Dark/busy desktop: deep smoked translucent obsidian so luminous white/ice-blue glyphs pop strongly
-    float3 coolShadow = float3(0.015, 0.022, 0.045);
-    float3 warmLit = mix(float3(0.10, 0.12, 0.17), u.accentColor.rgb * 0.22 + float3(0.06), u.styleParams.x >= 1.5 ? 0.55 : 0.20);
-    float3 shadedBase = mix(coolShadow, warmLit, pow(goochT, 0.90)) * mix(0.35, 1.0, ao) + float3(0.015, 0.02, 0.04) * fillT * ao;
-    float3 creaseCol = mix(float3(0.36, 0.42, 0.54), u.accentColor.rgb, 0.35);
-    shadedBase = mix(shadedBase, creaseCol, crease * 0.30 * ao);
-    float baseAlpha = clamp(mix(0.14, 0.28, (1.0 - goochT) * 0.55 + (1.0 - ao) * 0.45) + crease * 0.10, 0.12, 0.36);
+    float3 coolShadow = float3(0.02, 0.03, 0.06);
+    float3 warmLit = mix(float3(0.16, 0.20, 0.28), u.accentColor.rgb * 0.28 + float3(0.08), u.styleParams.x >= 1.5 ? 0.55 : 0.24);
+    float3 shadedBase = mix(coolShadow, warmLit, pow(goochT, 0.88)) * mix(0.42, 1.0, ao) + float3(0.025, 0.032, 0.055) * fillT * ao;
+    float3 creaseCol = mix(float3(0.44, 0.52, 0.66), u.accentColor.rgb, 0.35);
+    shadedBase = mix(shadedBase, creaseCol, crease * 0.34 * ao);
+    float baseAlpha = clamp(mix(0.46, 0.62, (1.0 - goochT) * 0.50 + (1.0 - ao) * 0.50) + crease * 0.06, 0.44, 0.68);
     float3 rimCol = clamp(mix(float3(0.92, 0.95, 1.0), u.accentColor.rgb, u.styleParams.x >= 1.5 ? 0.65 : 0.30 * u.juiceParams.z) * sleepDim, 0.0, 1.0);
     float3 col = mix(shadedBase * sleepDim, rimCol, rimFactor);
-    float alpha = mix(baseAlpha, 0.64, rimFactor) * sleepDim * veilFade;
+    float alpha = mix(baseAlpha, 0.78, rimFactor) * sleepDim * veilFade;
     return float4(col, alpha);
 }
 

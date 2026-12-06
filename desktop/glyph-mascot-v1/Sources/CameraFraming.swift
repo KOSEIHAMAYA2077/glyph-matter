@@ -57,6 +57,29 @@ enum MetalCameraFraming {
         return fixedRadius / max(0.001, sine - distanceFactor)
     }
 
+    static func minimumDistanceForRadius(
+        _ unscaledRadius: Float,
+        count: Int,
+        scale: Float,
+        formation: Float,
+        seedFocus: Float,
+        width: Float,
+        height: Float
+    ) -> Float {
+        let w = max(1, width), h = max(1, height)
+        let tangent = tan(Float.pi * 43 / 360)
+        let safeTangent = min(tangent * max(1, h - 24) / h,
+                              tangent * max(1, w - 24) / h)
+        let sine = safeTangent / sqrt(1 + safeTangent * safeTangent)
+        let focus = min(1, max(0, seedFocus))
+        let baseSize = max(0.052, 0.098 / pow(max(1, Float(count) / 160), 0.08))
+        let quadFactor: Float = 1.06 / sqrt(2)
+        let fixedQuadRadius = baseSize * (1 - focus) * quadFactor * scale
+        let distanceFactor = 104 / (h / (2 * tangent)) * focus * quadFactor
+        let bodyRadius = unscaledRadius * max(0.35, formation) * scale
+        return (bodyRadius + fixedQuadRadius) / max(0.001, sine - distanceFactor)
+    }
+
     static func farDistance(distance: Float, count: Int, scale: Float, formation: Float,
                             seedFocus: Float, height: Float, shape: MetalShape,
                             previous: MetalShape, sinceSwitch: Float) -> Float {

@@ -241,7 +241,12 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     private var forcedSleep: Bool = false
     var onSleepStateChanged: ((Bool) -> Void)?
     var lastTick: Double?
-    var turnX: Float = 0.36, turnY: Float = -0.44, zoom: Float = 0.78
+    var turnX: Float = 0.36, turnY: Float = -0.44, zoom: Float = 1.0
+    var orbitVelY: Float = 0
+    var orbitVelX: Float = 0
+    var autoSwayTime: Float = 0
+    var manualOrbitHoldUntil: Double = 0
+    var autoSwayHoldSeconds: Double = 8.0
     var renderedScale: Float = 1
     var renderedFormation: Float = 0
     var renderedDistance: Float = 4.2
@@ -514,6 +519,44 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    func beginManualOrbit(now: Double = ProcessInfo.processInfo.systemUptime) {
+        orbitVelY = 0
+        orbitVelX = 0
+        manualOrbitHoldUntil = now + autoSwayHoldSeconds
+        wakeUp()
+    }
+
+    func applyManualOrbit(dy: Float, dx: Float, now: Double = ProcessInfo.processInfo.systemUptime) {
+        turnY += dy
+        turnX += dx // Unclamped for full 360-degree pitch inspection from above/below
+        manualOrbitHoldUntil = now + autoSwayHoldSeconds
+        wakeUp()
+        if paused && !hidden { view?.draw() }
+    }
+
+    func endManualOrbit(velY: Float, velX: Float, now: Double = ProcessInfo.processInfo.systemUptime) {
+        orbitVelY = max(-12.0, min(12.0, velY))
+        orbitVelX = max(-12.0, min(12.0, velX))
+        manualOrbitHoldUntil = now + autoSwayHoldSeconds
+        wakeUp()
+    }
+
+    func stepManualOrbit(dt: Float, now: Double) {
+        guard dt > 0 else { return }
+        if abs(orbitVelY) > 0.004 || abs(orbitVelX) > 0.004 {
+            turnY += orbitVelY * dt
+            turnX += orbitVelX * dt
+            let damp = exp(-dt * 4.2)
+            orbitVelY *= damp
+            orbitVelX *= damp
+            if abs(orbitVelY) < 0.004 { orbitVelY = 0 }
+            if abs(orbitVelX) < 0.004 { orbitVelX = 0 }
+            if abs(orbitVelY) > 0.02 || abs(orbitVelX) > 0.02 {
+                manualOrbitHoldUntil = max(manualOrbitHoldUntil, now + autoSwayHoldSeconds)
+            }
+        }
+    }
+
     func forceSleep() {
         forcedSleep = true
         sleepFactor = 1.0
@@ -570,7 +613,20 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     }
 
     private func minimumFramingDistance(scale: Float, formation: Float, width: Float, height: Float) -> Float {
-        MetalCameraFraming.minimumDistance(
+        if isCustomMeshActive {
+            let hasAtmosphere = (customModel?.atmosphere ?? .none) != .none
+            let customRadius: Float = hasAtmosphere ? 1.68 : 1.54
+            return MetalCameraFraming.minimumDistanceForRadius(
+                customRadius,
+                count: displayed.count,
+                scale: scale,
+                formation: formation,
+                seedFocus: renderedSeedFocus,
+                width: max(1, width),
+                height: max(1, height)
+            )
+        }
+        return MetalCameraFraming.minimumDistance(
             count: displayed.count, scale: scale, formation: formation, seedFocus: renderedSeedFocus,
             width: max(1, width), height: max(1, height),
             shape: matter.state.shape, previous: previousShape, sinceSwitch: Float(matter.state.time - switchedAt)
@@ -582,7 +638,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let n = displayed.count
         let scale = renderedScale
         let distance = renderedDistance
-        let angleX = turnX + 0.08 * sin(t * 0.045)
+        let angleX = turnX + 0.08 * sin(autoSwayTime * 0.045)
         let angleY = turnY + (isCustomMeshActive ? 0.50 * sin(spinPhase) : spinPhase)
         let rx = simd_float4x4(columns: ([1,0,0,0],[0,cos(angleX),sin(angleX),0],[0,-sin(angleX),cos(angleX),0],[0,0,0,1]))
         let ry = simd_float4x4(columns: ([cos(angleY),0,-sin(angleY),0],[0,1,0,0],[sin(angleY),0,cos(angleY),0],[0,0,0,1]))
@@ -641,26 +697,40 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
 
-        let useDepthOnly = (outlineMode == .off)
+        // Pass 1: Strict 2-pass Depth Pre-Pass + frontmost silhouette shading (eliminates translucent overdraw shards)
         if isCustomMeshActive, let customVertexBuffer, customVertexCount > 0 {
-            encoder.setRenderPipelineState(useDepthOnly ? depthOnlyMeshPipeline : meshSilhouettePipeline)
+            encoder.setRenderPipelineState(depthOnlyMeshPipeline)
             encoder.setDepthStencilState(depthWriteState)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
             encoder.setVertexBuffer(customVertexBuffer, offset: 0, index: 1)
-            if !useDepthOnly {
-                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-            }
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: customVertexCount)
+
+            if outlineMode != .off {
+                encoder.setRenderPipelineState(meshSilhouettePipeline)
+                encoder.setDepthStencilState(depthReadState)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.setVertexBuffer(customVertexBuffer, offset: 0, index: 1)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: customVertexCount)
+            }
         } else if let partBuffer, partCount > 0 {
-            encoder.setRenderPipelineState(useDepthOnly ? depthOnlySilhouettePipeline : silhouettePipeline)
+            let triCount = Self.gridCols * Self.gridRows * 6
+            encoder.setRenderPipelineState(depthOnlySilhouettePipeline)
             encoder.setDepthStencilState(depthWriteState)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
             encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
             encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
-            if !useDepthOnly {
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: triCount, instanceCount: partCount)
+
+            if outlineMode != .off {
+                encoder.setRenderPipelineState(silhouettePipeline)
+                encoder.setDepthStencilState(depthReadState)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
+                encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
                 encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: triCount, instanceCount: partCount)
             }
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.gridCols * Self.gridRows * 6, instanceCount: partCount)
         }
 
         encoder.setRenderPipelineState(glyphPipeline)
@@ -702,8 +772,12 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         if touchGlow < 0.003 && targetGlow == 0 { touchGlow = 0 }
 
         if !paused {
+            stepManualOrbit(dt: Float(dt), now: start)
             flowPhase += Float(dt) * (0.42 + 2.6 * petJoy + 2.4 * pokeBoost + 1.6 * feedBoost)
-            spinPhase += Float(dt) * (0.042 + 0.52 * petJoy + 0.68 * pokeBoost)
+            if start >= manualOrbitHoldUntil && orbitVelY == 0 && orbitVelX == 0 {
+                autoSwayTime += Float(dt)
+                spinPhase += Float(dt) * (0.042 + 0.52 * petJoy + 0.68 * pokeBoost)
+            }
         }
 
         let shouldSleep = forcedSleep || ((start - lastInteractionUptime) >= idleSleepDelay)
@@ -725,7 +799,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         renderedDistance = max(renderedDistance, minimumFramingDistance(scale: renderedScale, formation: renderedFormation, width: bw, height: bh) * zoom)
 
         let age = matter.state.time - (matter.state.batches.last?.at ?? -100)
-        let preferred = (age < 3.8 || touchGlow > 0.03 || feedBoost > 0.03) ? 30 : 24
+        let isOrbitActive = abs(orbitVelY) > 0.01 || abs(orbitVelX) > 0.01 || (manualOrbitHoldUntil - start) > (autoSwayHoldSeconds - 0.6)
+        let preferred = isOrbitActive ? 60 : ((age < 3.8 || touchGlow > 0.03 || feedBoost > 0.03) ? 30 : 24)
         if view.preferredFramesPerSecond != preferred { view.preferredFramesPerSecond = preferred }
 
         guard let command = queue.makeCommandBuffer(),

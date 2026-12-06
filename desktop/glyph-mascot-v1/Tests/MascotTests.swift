@@ -346,6 +346,35 @@ enum MascotTestRunner {
         assertTrue(houseBP.primitives[3].points?.count == 10 && houseBP.primitives[3].shell == 0.04, "lathe 10-float pts & shell decoded")
         assertTrue(ProceduralSDFModeler.buildModel(from: houseBP) != nil, "gable house + repeatLinear + hollow lathe meshes cleanly")
 
+        // 16. 360° inertial orbit, custom SDF anti-clipping framing, & fast gate resilience
+        let shaderURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MascotGlyphs.metal")
+        var orbitMatter = MetalMatter()
+        _ = orbitMatter.add("霧の駅で傘を回すテスト文章を長く書いています。")
+        if let orbitRenderer = try? MascotRenderer(view: nil, matter: orbitMatter, shaderURL: shaderURL) {
+            assertTrue(abs(orbitRenderer.zoom - 1.0) < 0.001, "default zoom is 1.0 so meshes never start over-zoomed")
+            orbitRenderer.beginManualOrbit(now: 100.0)
+            orbitRenderer.applyManualOrbit(dy: 0.65, dx: 2.25, now: 100.0)
+            assertTrue(orbitRenderer.turnX > 2.0, "pitch turnX is unclamped for full 360 inspection (got \(orbitRenderer.turnX))")
+            assertTrue(orbitRenderer.manualOrbitHoldUntil >= 108.0, "manual orbit pauses auto-sway for 8s")
+            let yBeforeInertia = orbitRenderer.turnY
+            orbitRenderer.endManualOrbit(velY: 3.0, velX: -2.0, now: 100.0)
+            orbitRenderer.stepManualOrbit(dt: 0.05, now: 100.05)
+            assertTrue(orbitRenderer.turnY > yBeforeInertia && orbitRenderer.orbitVelY < 3.0 && orbitRenderer.orbitVelY > 0.0, "inertia advances angle and damps smoothly")
+        } else {
+            assertTrue(false, "MascotRenderer should initialize for orbit tests")
+        }
+
+        let safeCustomDist = MetalCameraFraming.minimumDistanceForRadius(
+            1.54, count: 200, scale: 1.4, formation: 0.9, seedFocus: 0, width: 640, height: 640
+        )
+        let rawSphereBound = (1.32 * 1.4) / sin(Float.pi * 43 / 360)
+        assertTrue(safeCustomDist > rawSphereBound, "custom SDF framing distance (\(safeCustomDist)) must enclose bounding sphere (\(rawSphereBound)) without clipping")
+        assertTrue(VertexModelerClient.fastGateMaxOutputTokens >= 1024, "fast gate token ceiling covers thinking + JSON")
+        assertTrue(VertexModelerClient.fastGateTimeoutSeconds >= 20.0, "fast gate timeout allows >= 20s")
+
         print("Mascot Swift unit tests passed!")
     }
 }
