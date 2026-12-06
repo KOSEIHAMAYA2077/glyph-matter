@@ -191,6 +191,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     let queue: MTLCommandQueue
     let library: MTLLibrary
+    let groundShadowPipeline: MTLRenderPipelineState
     let silhouettePipeline: MTLRenderPipelineState
     let meshSilhouettePipeline: MTLRenderPipelineState
     let depthOnlySilhouettePipeline: MTLRenderPipelineState
@@ -239,7 +240,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     private var forcedSleep: Bool = false
     var onSleepStateChanged: ((Bool) -> Void)?
     var lastTick: Double?
-    var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 0.78
+    var turnX: Float = 0.36, turnY: Float = -0.44, zoom: Float = 0.78
     var renderedScale: Float = 1
     var renderedFormation: Float = 0
     var renderedDistance: Float = 4.2
@@ -255,6 +256,20 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let options = MTLCompileOptions()
         options.fastMathEnabled = false
         let library = try device.makeLibrary(source: String(contentsOf: shaderURL, encoding: .utf8), options: options)
+
+        let shadowDesc = MTLRenderPipelineDescriptor()
+        shadowDesc.vertexFunction = library.makeFunction(name: "groundShadowVertex")
+        shadowDesc.fragmentFunction = library.makeFunction(name: "groundShadowFragment")
+        shadowDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        shadowDesc.colorAttachments[0].isBlendingEnabled = true
+        shadowDesc.colorAttachments[0].rgbBlendOperation = .add
+        shadowDesc.colorAttachments[0].alphaBlendOperation = .add
+        shadowDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        shadowDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        shadowDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.depthAttachmentPixelFormat = .depth32Float
+        self.groundShadowPipeline = try device.makeRenderPipelineState(descriptor: shadowDesc)
 
         let silDesc = MTLRenderPipelineDescriptor()
         silDesc.vertexFunction = library.makeFunction(name: "silhouetteVertex")
@@ -567,7 +582,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let scale = renderedScale
         let distance = renderedDistance
         let angleX = turnX + 0.08 * sin(t * 0.045)
-        let angleY = turnY + (isCustomMeshActive ? 0.62 * sin(spinPhase) : spinPhase)
+        let angleY = turnY + (isCustomMeshActive ? 0.50 * sin(spinPhase) : spinPhase)
         let rx = simd_float4x4(columns: ([1,0,0,0],[0,cos(angleX),sin(angleX),0],[0,-sin(angleX),cos(angleX),0],[0,0,0,1]))
         let ry = simd_float4x4(columns: ([cos(angleY),0,-sin(angleY),0],[0,1,0,0],[sin(angleY),0,cos(angleY),0],[0,0,0,1]))
         let rotation = rx * ry
@@ -613,8 +628,15 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     private func encodePasses(into pass: MTLRenderPassDescriptor, width: Float, height: Float, command: MTLCommandBuffer) {
         var (uniforms, rigUniforms) = buildUniforms(width: width, height: height)
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
-        encoder.label = "Mascot 2-Pass Silhouette & Glyphs"
+        encoder.label = "Mascot Shadow, Silhouette & Glyphs"
         encoder.setCullMode(.none)
+
+        // Pass 0: Soft ground contact shadow beneath floating creature
+        encoder.setRenderPipelineState(groundShadowPipeline)
+        encoder.setDepthStencilState(depthReadState)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
 
         let useDepthOnly = (outlineMode == .off)
         if isCustomMeshActive, let customVertexBuffer, customVertexCount > 0 {

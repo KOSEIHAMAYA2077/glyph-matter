@@ -206,6 +206,18 @@ enum ProceduralSDFModeler {
         return len > 1e-6 ? n / len : SIMD3<Float>(0, 1, 0)
     }
 
+    static func computeSDFOcclusion(_ blueprint: SDFBlueprint, at pos: SIMD3<Float>, normal: SIMD3<Float>) -> Float {
+        let steps: [Float] = [0.06, 0.14, 0.26, 0.42]
+        var occ: Float = 0.0
+        var weight: Float = 1.0
+        for h in steps {
+            let d = evaluateSDF(blueprint, at: pos + normal * h)
+            occ += max(0.0, h - d) * weight
+            weight *= 0.55
+        }
+        return max(0.22, min(1.0, 1.0 - occ * 2.1))
+    }
+
     // MARK: - Naive Surface Nets Mesher
 
     static func buildModel(from blueprint: SDFBlueprint) -> SculptedMeshModel? {
@@ -251,6 +263,7 @@ enum ProceduralSDFModeler {
         var cellVertexMap = [Int](repeating: -1, count: n * n * n)
         var meshPositions: [SIMD3<Float>] = []
         var meshNormals: [SIMD3<Float>] = []
+        var meshAO: [Float] = []
 
         for z in 0..<n {
             for y in 0..<n {
@@ -285,9 +298,11 @@ enum ProceduralSDFModeler {
                     guard crossings > 0 else { continue }
                     let pos = sum / Float(crossings)
                     let norm = gradientNormal(blueprint, at: pos)
+                    let ao = computeSDFOcclusion(blueprint, at: pos, normal: norm)
                     cellVertexMap[cellIdx(x, y, z)] = meshPositions.count
                     meshPositions.append(pos)
                     meshNormals.append(norm)
+                    meshAO.append(ao)
                 }
             }
         }
@@ -403,9 +418,9 @@ enum ProceduralSDFModeler {
             let ic = triIndices[t * 3 + 2]
             let pa = meshPositions[ia], pb = meshPositions[ib], pc = meshPositions[ic]
             let na = meshNormals[ia], nb = meshNormals[ib], nc = meshNormals[ic]
-            outVertices.append(MascotMeshVertex(position: SIMD4<Float>(pa, 1), normal: SIMD4<Float>(na, 0)))
-            outVertices.append(MascotMeshVertex(position: SIMD4<Float>(pb, 1), normal: SIMD4<Float>(nb, 0)))
-            outVertices.append(MascotMeshVertex(position: SIMD4<Float>(pc, 1), normal: SIMD4<Float>(nc, 0)))
+            outVertices.append(MascotMeshVertex(position: SIMD4<Float>(pa, 1), normal: SIMD4<Float>(na, meshAO[ia])))
+            outVertices.append(MascotMeshVertex(position: SIMD4<Float>(pb, 1), normal: SIMD4<Float>(nb, meshAO[ib])))
+            outVertices.append(MascotMeshVertex(position: SIMD4<Float>(pc, 1), normal: SIMD4<Float>(nc, meshAO[ic])))
 
             let area = Double(simd_length(simd_cross(pb - pa, pc - pa))) * 0.5
             totalArea += area
@@ -440,6 +455,7 @@ enum ProceduralSDFModeler {
 
             let pos = a * b0 + b * b1 + c * b2
             let rawN = na * b0 + nb * b1 + nc * b2
+            let ao = meshAO[triIndices[baseIdx]] * b0 + meshAO[triIndices[baseIdx + 1]] * b1 + meshAO[triIndices[baseIdx + 2]] * b2
             let norm = simd_length(rawN) > 1e-5 ? simd_normalize(rawN) : SIMD3<Float>(0, 1, 0)
             let refAxis: SIMD3<Float> = abs(norm.y) < 0.85 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
             let tangU = simd_normalize(simd_cross(refAxis, norm))
@@ -448,7 +464,7 @@ enum ProceduralSDFModeler {
             candidates.append(MascotSurfaceSample(
                 position: SIMD4<Float>(pos, 1),
                 normal: SIMD4<Float>(norm, 0),
-                tangentU: SIMD4<Float>(tangU, 0),
+                tangentU: SIMD4<Float>(tangU, ao),
                 tangentV: SIMD4<Float>(tangV, 0)
             ))
         }

@@ -124,6 +124,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var visitedMotifs: Set<String> = ["クラゲ"]
     var sessionTrail: [String] = ["クラゲ"]
     var sceneBuffer = SceneWritingBuffer()
+    var cooldownQueue = AmbientSceneCooldownQueue()
     var sceneIdleTimer: Timer?
     var privacyKeywordsOnly: Bool = {
         if UserDefaults.standard.object(forKey: "mascotPrivacyKeywordsOnly") != nil {
@@ -564,6 +565,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         watchFileURL = url
         UserDefaults.standard.set(url.path, forKey: "mascotWatchFilePath")
         sceneBuffer.reset()
+        cooldownQueue.clear()
         let w = FileDeltaWatcher(fileURL: url) { [weak self] delta in
             guard let self, self.watchEnabled else { return }
             self.ingestText(delta, sourceLabel: "scratchpad")
@@ -974,6 +976,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         if res.added > 0 {
             soundEngine.playEat(charCount: charCount)
         }
+        if SceneWritingBuffer.containsSceneBreak(text) {
+            cooldownQueue.clear()
+        }
         if let flushedScene = sceneBuffer.append(text, now: Date().timeIntervalSinceReferenceDate) {
             distillAmbientScene(flushedScene)
         }
@@ -981,12 +986,29 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func checkAmbientIdleFlush() {
         guard watchEnabled || enterSyncEnabled else { return }
+        if vertexClient.isEnabled && vertexClient.isConfigured,
+           let deferred = cooldownQueue.dequeueIfReady(cooldownRemaining: vertexClient.remainingAutoCooldown()) {
+            distillAmbientScene(deferred)
+            return
+        }
         if let scene = sceneBuffer.checkIdleFlush(now: Date().timeIntervalSinceReferenceDate) {
             distillAmbientScene(scene)
         }
     }
 
     private func distillAmbientScene(_ sceneText: String) {
+        if vertexClient.isEnabled && vertexClient.isConfigured {
+            let remaining = vertexClient.remainingAutoCooldown()
+            if remaining > 0 {
+                cooldownQueue.enqueue(sceneText)
+                AmbientDiagnosticLogger.log(event: "scene_deferred_cooldown", fields: [
+                    "remainingSec": Int(ceil(remaining)),
+                    "charCount": sceneText.count,
+                    "currentMotif": renderer.currentMotifLabel
+                ])
+                return
+            }
+        }
         lastSculptPromptText = sceneText
         AmbientDiagnosticLogger.log(event: "scene_flushed", fields: [
             "charCount": sceneText.count,
@@ -1429,6 +1451,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     @objc private func resetToSeed() {
         sceneBuffer.reset()
+        cooldownQueue.clear()
         sessionTrail = ["クラゲ"]
         visitedShapes = [.jellyfish]
         visitedMotifs = ["クラゲ"]

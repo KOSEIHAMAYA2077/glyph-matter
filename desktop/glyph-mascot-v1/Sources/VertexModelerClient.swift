@@ -242,6 +242,10 @@ final class VertexModelerClient {
         text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    func remainingAutoCooldown(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval {
+        max(0, autoCooldownSeconds - (now - lastRemoteRequestAt))
+    }
+
     func requestBlueprint(
         for text: String,
         bypassCooldown: Bool,

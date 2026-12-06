@@ -295,7 +295,38 @@ struct SilhouetteRaster {
     float4 position [[position]];
     float3 viewPos;
     float3 viewNormal;
+    float ao;
 };
+
+struct ShadowRaster {
+    float4 position [[position]];
+    float2 uv;
+};
+
+vertex ShadowRaster groundShadowVertex(uint vertexID [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
+    const float2 corners[6] = {
+        float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
+        float2(1.0, -1.0), float2(1.0, 1.0), float2(-1.0, 1.0)
+    };
+    float2 q = corners[vertexID % 6u];
+    float3 pLocal = float3(q.x * 1.28, -1.22, q.y * 1.28) * u.body.y * max(0.35, u.body.z);
+    float3 worldP = (u.rotation * float4(pLocal, 1.0)).xyz;
+    ShadowRaster out;
+    out.position = u.viewProjection * float4(worldP, 1.0);
+    out.uv = q;
+    return out;
+}
+
+fragment float4 groundShadowFragment(ShadowRaster r [[stage_in]], constant Uniforms &u [[buffer(0)]]) {
+    float d = length(r.uv);
+    if (d > 1.0) discard_fragment();
+    float falloff = exp(-d * d * 3.8) * smoothstep(1.0, 0.20, d);
+    float sleepDim = mix(1.0, 0.65, u.juiceParams.y);
+    if (u.styleParams.x < 0.5) {
+        return float4(0.06, 0.08, 0.14, falloff * 0.22 * sleepDim);
+    }
+    return float4(0.01, 0.015, 0.03, falloff * 0.42 * sleepDim);
+}
 
 float3 applyJuiceDeform(float3 pos, float t, constant Uniforms &u) {
     float breath = 1.0 + 0.012 * sin(t * 1.3);
@@ -353,6 +384,7 @@ vertex SilhouetteRaster silhouetteVertex(
     out.position = u.viewProjection * float4(worldCenter, 1.0);
     out.viewPos = viewPos;
     out.viewNormal = worldNormal;
+    out.ao = 1.0;
     return out;
 }
 
@@ -379,6 +411,7 @@ vertex SilhouetteRaster meshSilhouetteVertex(
     out.position = u.viewProjection * float4(worldCenter, 1.0);
     out.viewPos = viewPos;
     out.viewNormal = worldNormal;
+    out.ao = clamp(mv.normal.w > 0.01 ? mv.normal.w : 1.0, 0.22, 1.0);
     return out;
 }
 
@@ -386,10 +419,19 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
     if (u.styleParams.y < 0.5) discard_fragment();
     float3 n = normalize(r.viewNormal);
     float3 v = normalize(-r.viewPos);
-    float ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
+    if (dot(n, v) < 0.0) n = -n;
+    float ndotv = clamp(dot(n, v), 0.0, 1.0);
     float rim = pow(1.0 - ndotv, 2.2);
     float sleepDim = mix(1.0, 0.65, u.juiceParams.y);
     float edge = smoothstep(0.32, 0.78, rim);
+
+    // Gooch cool-to-warm directional shading + SDF AO + fwidth interior crease cues
+    float3 keyDir = normalize(float3(-0.55, 0.72, 0.42));
+    float3 fillDir = normalize(float3(0.65, -0.30, 0.50));
+    float goochT = clamp(0.5 + 0.5 * dot(n, keyDir), 0.0, 1.0);
+    float fillT = clamp(0.5 + 0.5 * dot(n, fillDir), 0.0, 1.0);
+    float ao = clamp(r.ao, 0.22, 1.0);
+    float crease = smoothstep(0.14, 0.52, length(dfdx(n)) + length(dfdy(n)));
 
     // u.styleParams.y: 0=off, 1=softVeil, 2=autoAdaptive (veil + morph/touch rim), 3=alwaysOn
     float morphDur = max(0.5, u.accentColor.w);
@@ -412,19 +454,28 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
     float rimFactor = edge * rimWeight;
 
     if (u.styleParams.x < 0.5) {
-        // Light desktop: subtle 8% sumi mist veil + optional dark rim
-        float3 mistBase = float3(0.14, 0.17, 0.22);
+        // Light desktop: cool slate shadow to warm stone lit + dark cavity creases
+        float3 coolShadow = float3(0.14, 0.19, 0.28);
+        float3 warmLit = float3(0.46, 0.44, 0.40);
+        float3 shadedBase = mix(coolShadow, warmLit, pow(goochT, 0.9)) * mix(0.45, 1.0, ao);
+        shadedBase = mix(shadedBase, float3(0.06, 0.08, 0.13), crease * 0.55);
+        float baseAlpha = clamp(mix(0.10, 0.26, (1.0 - goochT) * 0.65 + (1.0 - ao) * 0.55) + crease * 0.18, 0.08, 0.46);
         float3 rimCol = mix(float3(0.08, 0.10, 0.14), u.accentColor.rgb * 0.65, u.juiceParams.z * 0.55);
-        float3 col = mix(mistBase, rimCol, rimFactor);
-        float alpha = mix(0.08, 0.52, rimFactor) * sleepDim * veilFade;
+        float3 col = mix(shadedBase, rimCol, rimFactor);
+        float alpha = mix(baseAlpha, 0.56, rimFactor) * sleepDim * veilFade;
         return float4(col, alpha);
     }
 
-    // Dark/busy desktop: soft 26% dark veil behind floating glyphs + optional clean rim
-    float3 baseCol = float3(0.03, 0.04, 0.07) * sleepDim;
+    // Dark/busy desktop: cool midnight shadow to warm/silver top-left + subtle interior crease edge
+    float3 coolShadow = float3(0.025, 0.04, 0.085);
+    float3 warmLit = mix(float3(0.24, 0.27, 0.34), u.accentColor.rgb * 0.42 + float3(0.14), u.styleParams.x >= 1.5 ? 0.60 : 0.22);
+    float3 shadedBase = mix(coolShadow, warmLit, pow(goochT, 0.85)) * mix(0.35, 1.0, ao) + float3(0.03, 0.04, 0.07) * fillT * ao;
+    float3 creaseCol = mix(float3(0.55, 0.62, 0.74), u.accentColor.rgb, 0.35);
+    shadedBase = mix(shadedBase, creaseCol, crease * 0.38 * ao);
+    float baseAlpha = clamp(mix(0.24, 0.44, (1.0 - goochT) * 0.55 + (1.0 - ao) * 0.45) + crease * 0.14, 0.22, 0.58);
     float3 rimCol = clamp(mix(float3(0.92, 0.95, 1.0), u.accentColor.rgb, u.styleParams.x >= 1.5 ? 0.65 : 0.30 * u.juiceParams.z) * sleepDim, 0.0, 1.0);
-    float3 col = mix(baseCol, rimCol, rimFactor);
-    float alpha = mix(0.26, 0.72, rimFactor) * sleepDim * veilFade;
+    float3 col = mix(shadedBase * sleepDim, rimCol, rimFactor);
+    float alpha = mix(baseAlpha, 0.78, rimFactor) * sleepDim * veilFade;
     return float4(col, alpha);
 }
 
@@ -470,6 +521,7 @@ vertex Raster glyphVertex(
 
     Frame f;
     float gapFade = 1.0;
+    float glyphAO = 1.0;
     if (u.meshFlags.x != 0u && u.meshFlags.y > 0u) {
         uint sampleCount = u.meshFlags.y;
         uint baseIdx = g.identity.x % sampleCount;
@@ -491,13 +543,17 @@ vertex Raster glyphVertex(
                 float3 uDir = normalize(mix(sa.tangentU.xyz, sb.tangentU.xyz, frac));
                 float3 vDir = normalize(mix(sa.tangentV.xyz, sb.tangentV.xyz, frac));
                 f = { p, uDir, vDir };
+                float rawAO = mix(sa.tangentU.w, sb.tangentU.w, frac);
+                glyphAO = (rawAO > 0.01) ? clamp(rawAO, 0.25, 1.0) : 1.0;
             } else {
                 SurfaceSample pick = (frac < 0.5) ? sa : sb;
                 f = { pick.position.xyz, pick.tangentU.xyz, pick.tangentV.xyz };
                 gapFade = smoothstep(0.0, 0.35, abs(frac * 2.0 - 1.0));
+                glyphAO = (pick.tangentU.w > 0.01) ? clamp(pick.tangentU.w, 0.25, 1.0) : 1.0;
             }
         } else {
             f = { s0.position.xyz, s0.tangentU.xyz, s0.tangentV.xyz };
+            glyphAO = (s0.tangentU.w > 0.01) ? clamp(s0.tangentU.w, 0.25, 1.0) : 1.0;
         }
     } else {
         float2 flowAB = float2(fract(g.material.x + u.juiceParams.w * 0.032), g.material.y);
@@ -544,8 +600,17 @@ vertex Raster glyphVertex(
         center = mix(g.source.xyz, center, sm) + float3(radius * cos(angle), radius * sin(angle), (.2 + randomUnit(g.identity.y + 3) * .5) * envelope * sin(angle * .71));
     }
 
+    float3 roughWorldCenter = (u.rotation * float4(center * u.body.y, 1.0)).xyz;
+    float3 roughCamDir = normalize(float3(0.0, 0.0, u.params.x) - roughWorldCenter);
+    float3 surfWorldN = normalize((u.rotation * float4(cross(f.u, f.v), 0.0)).xyz);
+    if (dot(surfWorldN, roughCamDir) < 0.0) surfWorldN = -surfWorldN;
+    float3 keyDir = normalize(float3(-0.55, 0.72, 0.42));
+    float litT = clamp(0.5 + 0.5 * dot(surfWorldN, keyDir), 0.0, 1.0);
+    float roughDepthT = clamp((1.2 * u.body.y + roughWorldCenter.z) / (2.4 * u.body.y), 0.0, 1.0);
+    float shadeSize = mix(0.78, 1.14, litT * 0.65 + roughDepthT * 0.35) * mix(0.84, 1.04, glyphAO);
+
     float phase = g.material.w, pulse = 1.0 + .06 * sin(t * .19 + phase), roll = .12 * sin(t * .13 + phase * 1.3);
-    float sizeMul = isContour ? 1.18 : 1.0;
+    float sizeMul = (isContour ? 1.18 : 1.0) * shadeSize;
     float2 q2 = quad[vertexID] * u.body.w * pulse * sizeMul;
     float c = cos(roll), s = sin(roll);
     float2 on = float2(c * q2.x - s * q2.y, s * q2.x + c * q2.y);
@@ -558,10 +623,9 @@ vertex Raster glyphVertex(
     float3 plane = mix(free, f.u * on.x + f.v * on.y, u.params.y * blend);
     float settled = smoothstep(0.0, 2.2, age);
     float birthFlash = 1.0 - smoothstep(0.0, 1.2, age);
-    float3 worldCenter = (u.rotation * float4(center * u.body.y, 1.0)).xyz;
-    float3 camDir = normalize(float3(0.0, 0.0, u.params.x) - worldCenter);
-    float3 surfN = normalize((u.rotation * float4(cross(f.u, f.v), 0.0)).xyz);
-    if (dot(surfN, camDir) < 0.0) surfN = -surfN;
+    float3 worldCenter = roughWorldCenter;
+    float3 camDir = roughCamDir;
+    float3 surfN = surfWorldN;
 
     // Build an upright, camera-readable frame curved along surfN so quads never invert or collapse to 1px lines
     float3 blendedN = normalize(mix(surfN, camDir, isContour ? 0.80 : 0.58));
@@ -588,37 +652,43 @@ vertex Raster glyphVertex(
     float touchGlow = u.juiceParams.z;
     float wave = 0.5 + 0.5 * sin(worldCenter.y * 2.4 - t * 2.2 + g.material.w * 0.5);
     float3 shiftCol = mix(u.accentColor.rgb, float3(0.95, 0.45, 0.72), wave);
-    float depthT = clamp((1.5 * u.body.y + worldCenter.z) / (3.0 * u.body.y), 0.0, 1.0);
-    float3 normal = normalize((u.rotation * float4(cross(f.u, f.v), 0.0)).xyz);
-    float facing = dot(normal, camDir);
+    float depthT = clamp((1.2 * u.body.y + worldCenter.z) / (2.4 * u.body.y), 0.0, 1.0);
+    float facing = dot(surfWorldN, camDir);
     float rimWeight = pow(1.0 - clamp(abs(facing), 0.0, 1.0), 1.6);
 
     if (u.styleParams.x < 0.5) {
-        // Editorial Sumi Ink on light desktop; blooms slowly toward warm chromatic tint on touch
-        float3 sumi = float3(0.08, 0.10, 0.14);
-        float3 touched = mix(sumi, shiftCol * 0.78, touchGlow * 0.85);
+        // Light desktop: cool indigo-sumi shadows, warm charcoal lit faces, crisp aerial depth
+        float3 coolSumi = float3(0.03, 0.05, 0.11);
+        float3 warmSumi = float3(0.24, 0.22, 0.20);
+        float3 shadedSumi = mix(coolSumi, warmSumi, litT) * mix(0.65, 1.0, glyphAO);
+        float3 touched = mix(shadedSumi, shiftCol * 0.78, touchGlow * 0.85);
         float3 baseInk = mix(touched, g.ink.xyz * 0.75, freshness * 0.45);
-        baseInk = mix(baseInk, float3(0.02, 0.03, 0.05), rimWeight * 0.40 * (1.0 - touchGlow * 0.6));
+        baseInk = mix(baseInk, float3(0.02, 0.03, 0.05), rimWeight * 0.35 * (1.0 - touchGlow * 0.6));
         out.ink = mix(baseInk, float3(0.35, 0.40, 0.50), u.juiceParams.y * 0.45);
-        float depthAlpha = 0.48 + 0.52 * depthT;
-        out.light = clamp(depthAlpha * gapFade * (1.0 + 0.16 * rimWeight) * mix(1.0, 0.65, u.juiceParams.y), 0.0, 1.0);
+        float depthAlpha = 0.36 + 0.64 * depthT;
+        out.light = clamp(depthAlpha * gapFade * mix(0.75, 1.06, litT) * mix(0.72, 1.0, glyphAO) * (1.0 + 0.14 * rimWeight) * mix(1.0, 0.65, u.juiceParams.y), 0.0, 1.0);
     } else if (u.styleParams.x < 1.5) {
-        // Crisp Chalk White on dark desktop; luminous and legible at all depth angles
-        float3 chalk = float3(0.98, 0.99, 1.0);
-        float3 touched = mix(chalk, shiftCol, touchGlow * 0.85);
+        // Dark desktop: warm bright chalk on lit faces, cool slate-blue on shadow/AO faces
+        float3 warmChalk = float3(1.0, 0.99, 0.96);
+        float3 coolShadowInk = float3(0.46, 0.56, 0.74);
+        float3 shadedChalk = mix(coolShadowInk, warmChalk, litT) * mix(0.58, 1.0, glyphAO);
+        float3 touched = mix(shadedChalk, shiftCol, touchGlow * 0.85);
         float3 baseInk = mix(touched, g.ink.xyz, freshness * 0.55);
-        baseInk = mix(baseInk, float3(0.75, 0.82, 0.96), u.juiceParams.y * 0.45);
-        out.ink = mix(baseInk, float3(1.0), birthFlash * 0.45 + rimWeight * 0.25 * (1.0 - touchGlow * 0.6));
-        float depthAlpha = 0.66 + 0.34 * depthT;
-        out.light = clamp(depthAlpha * gapFade * mix(1.0, 0.68, u.juiceParams.y) * (1.0 + birthFlash * 0.3), 0.0, 1.0);
+        baseInk = mix(baseInk, float3(0.70, 0.78, 0.94), u.juiceParams.y * 0.45);
+        out.ink = clamp(mix(baseInk, float3(1.0), birthFlash * 0.42 + rimWeight * 0.20 * (1.0 - touchGlow * 0.6)), 0.0, 1.0);
+        float depthAlpha = mix(0.42, 1.0, depthT);
+        out.light = clamp(depthAlpha * gapFade * mix(0.62, 1.06, litT) * mix(0.68, 1.0, glyphAO) * mix(1.0, 0.68, u.juiceParams.y) * (1.0 + birthFlash * 0.3), 0.0, 1.0);
     } else {
-        // Rich Accent Ink with gentle touch color wave
+        // Accent Ink with Gooch cool-to-warm modulation and SDF AO depth
         float3 accentBase = mix(u.accentColor.rgb, g.ink.xyz, 0.35);
-        float3 touched = mix(accentBase, shiftCol, touchGlow * 0.85);
+        float3 coolAccent = accentBase * 0.52;
+        float3 warmAccent = mix(accentBase, float3(1.0, 0.97, 0.90), 0.38);
+        float3 shadedAccent = mix(coolAccent, warmAccent, litT) * mix(0.58, 1.0, glyphAO);
+        float3 touched = mix(shadedAccent, shiftCol, touchGlow * 0.85);
         float3 flashed = mix(touched, float3(1.0), birthFlash * 0.45);
         out.ink = mix(flashed, float3(0.70, 0.78, 0.94), u.juiceParams.y * 0.45);
-        float depthLight = .45 + .55 * depthT;
-        out.light = clamp(depthLight * gapFade * mix(1.0, 0.68, u.juiceParams.y) * (1.0 + birthFlash * 0.35), 0.0, 1.0);
+        float depthLight = mix(0.38, 1.0, depthT);
+        out.light = clamp(depthLight * gapFade * mix(0.65, 1.06, litT) * mix(0.68, 1.0, glyphAO) * mix(1.0, 0.68, u.juiceParams.y) * (1.0 + birthFlash * 0.35), 0.0, 1.0);
     }
     out.isContour = isContour ? 1.0 : 0.0;
     return out;

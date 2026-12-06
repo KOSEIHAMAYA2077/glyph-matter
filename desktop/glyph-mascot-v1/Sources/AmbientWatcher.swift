@@ -478,6 +478,35 @@ final class SceneWritingBuffer {
     }
 }
 
+final class AmbientSceneCooldownQueue {
+    private(set) var pendingScene: String?
+
+    func enqueue(_ scene: String) {
+        let trimmed = scene.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if SceneWritingBuffer.containsSceneBreak(trimmed) {
+            pendingScene = String(trimmed.suffix(650))
+            return
+        }
+        if let existing = pendingScene, !existing.isEmpty {
+            let combined = "\(existing)\n\(trimmed)"
+            pendingScene = String(combined.suffix(650))
+        } else {
+            pendingScene = String(trimmed.suffix(650))
+        }
+    }
+
+    func dequeueIfReady(cooldownRemaining: TimeInterval) -> String? {
+        guard cooldownRemaining <= 0, let scene = pendingScene else { return nil }
+        pendingScene = nil
+        return scene
+    }
+
+    func clear() {
+        pendingScene = nil
+    }
+}
+
 enum AmbientDiagnosticLogger {
     private static let queue = DispatchQueue(label: "org.glyphmatter.mascot.diaglog", qos: .utility)
     private static let maxBytes: UInt64 = 512 * 1024

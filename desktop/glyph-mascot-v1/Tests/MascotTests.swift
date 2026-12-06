@@ -218,6 +218,39 @@ enum MascotTestRunner {
         }
         assertTrue(decodedSkipReason.skip == true && decodedSkipReason.skipReason == "現在のモチーフと変化なし", "skipReason decoded cleanly")
 
+        // 10. Baked SDF AO & cooldown pending-scene retention
+        if let cupModel = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[0]) {
+            var minVertexAO: Float = 2.0
+            var maxVertexAO: Float = -1.0
+            for v in cupModel.vertices {
+                let ao = v.normal.w
+                assertTrue(ao.isFinite && ao >= 0.22 && ao <= 1.0, "vertex AO in valid range: \(ao)")
+                minVertexAO = min(minVertexAO, ao)
+                maxVertexAO = max(maxVertexAO, ao)
+            }
+            assertTrue((maxVertexAO - minVertexAO) > 0.15, "SDF AO differentiates concave interior from exterior: \(minVertexAO)..\(maxVertexAO)")
+            for s in cupModel.samples {
+                let ao = s.tangentU.w
+                assertTrue(ao.isFinite && ao >= 0.22 && ao <= 1.0, "sample AO in valid range: \(ao)")
+            }
+        } else {
+            assertTrue(false, "coffee cup model failed to build for AO test")
+        }
+
+        let cdQueue = AmbientSceneCooldownQueue()
+        cdQueue.enqueue("古書店の棚に埃をかぶった洋書が並び、真鍮のランプが点いていた。")
+        assertTrue(cdQueue.dequeueIfReady(cooldownRemaining: 8.0) == nil, "deferred scene waits during cooldown")
+        cdQueue.enqueue("奥のカウンターの上では三毛猫が丸くなって眠っていた。")
+        assertTrue(cdQueue.dequeueIfReady(cooldownRemaining: 3.0) == nil, "still buffered before cooldown expires")
+        let flushedDeferred = cdQueue.dequeueIfReady(cooldownRemaining: 0.0)
+        assertTrue(flushedDeferred != nil && flushedDeferred!.contains("ランプ") && flushedDeferred!.contains("三毛猫"), "merged scene dequeued when cooldown expires: \(flushedDeferred ?? "")")
+        assertTrue(cdQueue.dequeueIfReady(cooldownRemaining: 0.0) == nil, "queue cleared after dequeue")
+
+        cdQueue.enqueue("前の場面の古い描写")
+        cdQueue.enqueue("## 第四章 夏祭り\n\n赤い提灯が参道に揺れていた。")
+        let chapterDeferred = cdQueue.dequeueIfReady(cooldownRemaining: 0.0)
+        assertTrue(chapterDeferred != nil && chapterDeferred!.contains("提灯") && !chapterDeferred!.contains("古い描写"), "chapter break replaces stale queued scene")
+
         print("Mascot Swift unit tests passed!")
     }
 }
