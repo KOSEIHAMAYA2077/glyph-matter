@@ -190,7 +190,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             return
         }
 
-        NSApp.setActivationPolicy(.accessory)
+        NSApp.setActivationPolicy(.regular)
         setupMenuBar()
         setupFloatingPanel()
         setupWatcher()
