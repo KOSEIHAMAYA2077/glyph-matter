@@ -599,7 +599,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         translation.columns.3.z = -distance
         let density = min(1, max(0, (log2(Float(max(1, n))) - 4) / 5))
         let alignment = 0.98 * density * density * (3 - 2 * density)
-        let baseSize = max(0.052, 0.098 / pow(max(1, Float(n) / 160), 0.08)) * glyphScaleMultiplier
+        let baseSize = max(0.062, 0.112 / pow(max(1, Float(n) / 160), 0.08)) * glyphScaleMultiplier
         let projectionScale = max(1, height) / (2 * tan(Float.pi * 43 / 360))
         let size = baseSize + (104 * distance / projectionScale / scale - baseSize) * renderedSeedFocus
         let word = metalWordPhases(time: matter.state.time, seed: matter.state.seed)

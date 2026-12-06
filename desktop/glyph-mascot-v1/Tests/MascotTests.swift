@@ -251,6 +251,21 @@ enum MascotTestRunner {
         let chapterDeferred = cdQueue.dequeueIfReady(cooldownRemaining: 0.0)
         assertTrue(chapterDeferred != nil && chapterDeferred!.contains("提灯") && !chapterDeferred!.contains("古い描写"), "chapter break replaces stale queued scene")
 
+        // 11. Intra-chapter cumulative context vs cross-chapter hard reset & cooldown deduplication
+        let chapterBuf = SceneWritingBuffer()
+        let ch5Part1 = chapterBuf.append("## 第五章 冬の港\n\n古い漁船が白い息を吐きながら朝の港に停泊していた。漁船の甲板には薄い雪が積もっている。\n\n", now: 200.0)
+        assertTrue(ch5Part1 != nil && ch5Part1!.contains("漁船"), "chapter 5 part 1 flushes fishing boat")
+        let ch5Part2 = chapterBuf.append("海風が帆柱を揺らし、遠くの波止場に灯台とカモメが見えた。雪が静かに降っている。\n\n", now: 210.0)
+        assertTrue(ch5Part2 != nil && ch5Part2!.contains("漁船") && ch5Part2!.contains("灯台"), "chapter 5 part 2 preserves earlier intra-chapter subject 漁船: \(ch5Part2 ?? "")")
+        let ch6 = chapterBuf.append("## 第六章 夜の列車\n\n夜行列車が暗い鉄橋を渡り、窓の外に星の光が静かに流れていった。\n\n", now: 220.0)
+        assertTrue(ch6 != nil && ch6!.contains("夜行列車") && !ch6!.contains("漁船") && !ch6!.contains("灯台"), "chapter 6 hard-resets chapter 5 context: \(ch6 ?? "")")
+
+        let dedupQueue = AmbientSceneCooldownQueue()
+        dedupQueue.enqueue("漁船が港に泊まる。")
+        dedupQueue.enqueue("漁船が港に泊まる。\n灯台が遠く光る。")
+        let dedupOut = dedupQueue.dequeueIfReady(cooldownRemaining: 0.0) ?? ""
+        assertTrue(dedupOut == "漁船が港に泊まる。\n灯台が遠く光る。", "cumulative snapshot deduplicates previous part cleanly: \(dedupOut)")
+
         print("Mascot Swift unit tests passed!")
     }
 }

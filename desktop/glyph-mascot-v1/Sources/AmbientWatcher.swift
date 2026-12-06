@@ -379,6 +379,7 @@ final class SceneWritingBuffer {
     var maxPendingChars: Int = 180
 
     private var pendingText: String = ""
+    private var chapterContext: String = ""
     private var lastAppendTime: TimeInterval = 0
 
     private static let chapterLineRegex = try? NSRegularExpression(pattern: "^第[一二三四五六七八九十百0-9０-９]+[章節話部幕]")
@@ -438,11 +439,13 @@ final class SceneWritingBuffer {
 
     func append(_ delta: String, now: TimeInterval) -> String? {
         if Self.containsSceneBreak(delta) {
+            chapterContext = ""
             pendingText = Self.sliceFromLastSceneBreak(delta)
         } else {
             let hadTrailingNewline = pendingText.hasSuffix("\n") || pendingText.hasSuffix("\r\n")
             pendingText += delta
             if delta.hasPrefix("\n\n") && hadTrailingNewline {
+                chapterContext = ""
                 pendingText = delta
             }
         }
@@ -469,11 +472,16 @@ final class SceneWritingBuffer {
     private func flush() -> String {
         let trimmed = pendingText.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingText = ""
-        return String(trimmed.suffix(650))
+        if !trimmed.isEmpty {
+            let combined = chapterContext.isEmpty ? trimmed : "\(chapterContext)\n\(trimmed)"
+            chapterContext = String(combined.suffix(700))
+        }
+        return chapterContext
     }
 
     func reset() {
         pendingText = ""
+        chapterContext = ""
         lastAppendTime = 0
     }
 }
@@ -485,14 +493,18 @@ final class AmbientSceneCooldownQueue {
         let trimmed = scene.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if SceneWritingBuffer.containsSceneBreak(trimmed) {
-            pendingScene = String(trimmed.suffix(650))
+            pendingScene = String(trimmed.suffix(700))
             return
         }
         if let existing = pendingScene, !existing.isEmpty {
-            let combined = "\(existing)\n\(trimmed)"
-            pendingScene = String(combined.suffix(650))
+            if trimmed.contains(existing) {
+                pendingScene = String(trimmed.suffix(700))
+            } else {
+                let combined = "\(existing)\n\(trimmed)"
+                pendingScene = String(combined.suffix(700))
+            }
         } else {
-            pendingScene = String(trimmed.suffix(650))
+            pendingScene = String(trimmed.suffix(700))
         }
     }
 

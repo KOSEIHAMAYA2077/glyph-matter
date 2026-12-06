@@ -415,10 +415,11 @@ final class VertexModelerClient {
             The input below is either a short passage from their draft OR weighted keywords distilled from it (with sensory/repeated terms weighted higher).
             \(motifContext)
             Choose ONE concrete, memorable visual object, animal, plant, weather/scene element, or artifact that best symbolizes the mood or motif of this scene.
-            IMPORTANT: Return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true} if:
+            IMPORTANT: Return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true,"skipReason":"..."} if:
             - the input is mostly conversational chatter/dialogue with no clear visual anchor,
             - there is no strong concrete visual image yet, OR
-            - the mood clearly stays within the current motif ("\(currentMotif ?? "")") without a meaningful shift.
+            - PRIORITY FOR CONTINUITY: the current motif ("\(currentMotif ?? "")") is still relevant to the chapter's main subject (even if a new secondary/background detail like a lighthouse or bird is briefly mentioned once) — keep the current motif with skipReason "現在のモチーフが章の主題に適合".
+            Only switch to a new motif when a DIFFERENT concrete subject clearly dominates the passage (higher weight / repeated focus) or the chapter/setting has clearly changed.
             """
         case .manualTest:
             taskLead = """
