@@ -30,3 +30,13 @@ mkdir -p "$APP_OUT/Contents/MacOS" "$APP_OUT/Contents/Resources"
 /usr/bin/codesign --force --sign - "$APP_OUT"
 /usr/bin/codesign --verify --strict "$APP_OUT"
 echo "Built: $APP_OUT"
+
+if [[ -z "${1:-}" ]]; then
+  USER_APP="$HOME/Applications/GlyphMatterMascot.app"
+  mkdir -p "$HOME/Applications"
+  rm -rf "$USER_APP"
+  /usr/bin/ditto --noextattr --norsrc "$APP_OUT" "$USER_APP"
+  /usr/bin/codesign --force --sign - "$USER_APP"
+  /usr/bin/codesign --verify --strict "$USER_APP"
+  echo "Installed: $USER_APP"
+fi
