@@ -32,12 +32,12 @@ enum VertexModelerError: Error, LocalizedError {
 }
 
 final class VertexModelerClient {
-    static let defaultModel = "gemini-4-hydrogen"
+    static let defaultModel = "gemini-3.8-flash"
     static let supportedModels = [
-        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3-flash-preview",
     ]
 
     var autoCooldownSeconds: TimeInterval = 15.0
@@ -68,8 +68,12 @@ final class VertexModelerClient {
     }
 
     init() {
-        self.config = Self.loadConfig()
+        let (loaded, migrated) = Self.loadConfig()
+        self.config = loaded
         self.library = Self.loadLibrary()
+        if migrated {
+            persistConfig()
+        }
     }
 
     var effectiveApiKey: String {
@@ -86,7 +90,7 @@ final class VertexModelerClient {
             return envModel
         }
         let m = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if m.isEmpty || m.hasPrefix("gemini-2.5") {
+        if m.isEmpty || m.hasPrefix("gemini-2.5") || m.hasPrefix("gemini-4-hydrogen") {
             return Self.defaultModel
         }
         return m
@@ -148,16 +152,18 @@ final class VertexModelerClient {
         }
     }
 
-    private static func loadConfig() -> VertexConfig {
+    private static func loadConfig() -> (VertexConfig, Bool) {
         if let data = try? Data(contentsOf: configURL),
            var decoded = try? JSONDecoder().decode(VertexConfig.self, from: data) {
-            if decoded.model.hasPrefix("gemini-2.5") || decoded.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = decoded.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("gemini-2.5") || trimmed.hasPrefix("gemini-4-hydrogen") || trimmed.isEmpty {
                 decoded.model = defaultModel
+                return (decoded, true)
             }
-            return decoded
+            return (decoded, false)
         }
         let envKey = ProcessInfo.processInfo.environment["VERTEX_API_KEY"] ?? ""
-        return VertexConfig(apiKey: "", model: defaultModel, enabled: !envKey.isEmpty)
+        return (VertexConfig(apiKey: "", model: defaultModel, enabled: !envKey.isEmpty), false)
     }
 
     private static func loadLibrary() -> [SavedSculptureEntry] {

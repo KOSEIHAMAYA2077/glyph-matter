@@ -55,7 +55,7 @@ enum ProceduralSDFModeler {
     static let gridResolution = 40
     static let gridBound: Float = 1.55
     static let targetMaxRadius: Float = 1.32
-    static let sampleTargetCount = 2048
+    static let sampleTargetCount = 1400
 
     // MARK: - SDF Math
 
@@ -412,12 +412,13 @@ enum ProceduralSDFModeler {
         }
         guard totalArea > 1e-6 else { return nil }
 
-        // Deterministic area-weighted surface sampling via golden-ratio low-discrepancy sequence
-        var samples: [MascotSurfaceSample] = []
-        samples.reserveCapacity(sampleTargetCount)
+        // Step A: Draw dense area-weighted candidate points across triangles
+        let candidateCount = 6500
+        var candidates: [MascotSurfaceSample] = []
+        candidates.reserveCapacity(candidateCount)
         var triCursor = 0
-        for s in 0..<sampleTargetCount {
-            let frac = (Double(s) + 0.5) / Double(sampleTargetCount) * totalArea
+        for s in 0..<candidateCount {
+            let frac = (Double(s) + 0.5) / Double(candidateCount) * totalArea
             while triCursor + 1 < areas.count && areas[triCursor] < frac {
                 triCursor += 1
             }
@@ -443,13 +444,91 @@ enum ProceduralSDFModeler {
             let tangU = simd_normalize(simd_cross(refAxis, norm))
             let tangV = simd_normalize(simd_cross(norm, tangU))
 
-            samples.append(MascotSurfaceSample(
+            candidates.append(MascotSurfaceSample(
                 position: SIMD4<Float>(pos, 1),
                 normal: SIMD4<Float>(norm, 0),
                 tangentU: SIMD4<Float>(tangU, 0),
                 tangentV: SIMD4<Float>(tangV, 0)
             ))
         }
+
+        // Step B: Permutation for spatially even candidate order, then fine 3D Poisson-Disk spacing
+        var orderedIndices = Array(0..<candidates.count)
+        orderedIndices.sort { lhs, rhs in
+            metalHash(UInt32(lhs) &* 2_654_435_761 &+ 97) < metalHash(UInt32(rhs) &* 2_654_435_761 &+ 97)
+        }
+
+        var acceptedIndices: [Int] = []
+        acceptedIndices.reserveCapacity(sampleTargetCount)
+        var usedMask = [Bool](repeating: false, count: candidates.count)
+        var minDist: Float = 0.088
+        let desiredMin = min(1050, sampleTargetCount)
+
+        for pass in 0..<7 {
+            let minDistSq = minDist * minDist
+            for idx in orderedIndices where !usedMask[idx] {
+                let cp = candidates[idx].position
+                let c3 = SIMD3<Float>(cp.x, cp.y, cp.z)
+                var tooClose = false
+                for accIdx in acceptedIndices {
+                    let ap = candidates[accIdx].position
+                    let dSq = simd_length_squared(c3 - SIMD3<Float>(ap.x, ap.y, ap.z))
+                    if dSq < minDistSq {
+                        tooClose = true
+                        break
+                    }
+                }
+                if !tooClose {
+                    acceptedIndices.append(idx)
+                    usedMask[idx] = true
+                    if acceptedIndices.count >= sampleTargetCount { break }
+                }
+            }
+            if acceptedIndices.count >= desiredMin || pass == 6 { break }
+            minDist *= 0.90
+        }
+
+        // Fallback if tiny mesh still needs points
+        if acceptedIndices.count < 240 {
+            for idx in orderedIndices where !usedMask[idx] {
+                acceptedIndices.append(idx)
+                if acceptedIndices.count >= min(sampleTargetCount, candidates.count) { break }
+            }
+        }
+
+        // Step C: Bucket into 20 horizontal elevation flow bands sorted by azimuth around Y,
+        // packing (bandStart, bandLen) into (position.w, normal.w) for O(1) GPU streamline drift.
+        var accepted = acceptedIndices.map { candidates[$0] }
+        var minY: Float = .greatestFiniteMagnitude
+        var maxY: Float = -.greatestFiniteMagnitude
+        for s in accepted {
+            minY = min(minY, s.position.y)
+            maxY = max(maxY, s.position.y)
+        }
+        let spanY = max(0.001, maxY - minY)
+        let bandCount = 20
+        var bands = [[MascotSurfaceSample]](repeating: [], count: bandCount)
+        for s in accepted {
+            let b = min(bandCount - 1, max(0, Int(((s.position.y - minY) / spanY) * Float(bandCount))))
+            bands[b].append(s)
+        }
+
+        var samples: [MascotSurfaceSample] = []
+        samples.reserveCapacity(accepted.count)
+        for b in 0..<bandCount {
+            guard !bands[b].isEmpty else { continue }
+            var ring = bands[b].sorted { lhs, rhs in
+                atan2(lhs.position.z, lhs.position.x) < atan2(rhs.position.z, rhs.position.x)
+            }
+            let bandStart = Float(samples.count)
+            let bandLen = Float(ring.count)
+            for i in ring.indices {
+                ring[i].position.w = bandStart
+                ring[i].normal.w = bandLen
+            }
+            samples.append(contentsOf: ring)
+        }
+        accepted.removeAll(keepingCapacity: false)
 
         let ink = parseAccentInk(blueprint.accentInk)
         return SculptedMeshModel(

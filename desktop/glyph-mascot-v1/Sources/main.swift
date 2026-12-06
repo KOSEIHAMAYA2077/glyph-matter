@@ -123,12 +123,13 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var visitedMotifs: Set<String> = ["クラゲ"]
     var currentSize: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: "mascotWindowSize")
-        return saved >= 220 ? CGFloat(min(620, max(220, saved))) : 380
+        return saved >= 220 ? CGFloat(min(680, max(220, saved))) : 460
     }()
     var glyphScale: Float = {
         let saved = UserDefaults.standard.double(forKey: "mascotGlyphScale")
-        return saved >= 0.4 ? Float(min(1.5, max(0.65, saved))) : 0.95
+        return saved >= 0.4 ? Float(min(1.5, max(0.60, saved))) : 0.90
     }()
+    var showOutline: Bool = UserDefaults.standard.bool(forKey: "mascotShowOutline")
     var sizePanel: NSPanel?
     var windowSizeSlider: NSSlider?
     var windowSizeLabel: NSTextField?
@@ -177,8 +178,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private static func seedInitialMatter() -> MetalMatter {
         var matter = MetalMatter()
-        let seedText = "深い海の底で透明なクラゲがゆらゆらと漂い、言葉の気配が静かな輪郭を結んでいく"
-        _ = matter.add(seedText, repeatCount: 10, ink: .cyan)
+        let seedText = "深い海の底で透明なクラゲがゆらゆらと漂い言葉の気配が静かな輪郭を結んでいく"
+        _ = matter.add(seedText, repeatCount: 30, ink: .cyan)
         matter.state.shape = .jellyfish
         matter.state.time = 12.0
         return matter
@@ -189,11 +190,60 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             runHeadlessVerification(outputDir: URL(fileURLWithPath: outDir, isDirectory: true))
             return
         }
+        if let queryText = argument("--verify-vertex-png"),
+           let idx = arguments.firstIndex(of: "--verify-vertex-png"),
+           idx + 2 < arguments.count {
+            let outPath = arguments[idx + 2]
+            runLiveVertexVerification(text: queryText, outputURL: URL(fileURLWithPath: outPath))
+            return
+        }
 
         NSApp.setActivationPolicy(.regular)
         setupMenuBar()
         setupFloatingPanel()
         setupWatcher()
+    }
+
+    private func runLiveVertexVerification(text: String, outputURL: URL) {
+        do {
+            guard let shaderURL = Bundle.main.url(forResource: "MascotGlyphs", withExtension: "metal")
+                ?? findLocalShaderURL() else {
+                throw MetalLabError.missingShader
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var fetchedBP: SDFBlueprint?
+            var fetchErr: Error?
+            vertexClient.requestBlueprint(for: text, bypassCooldown: true, forceNewVariant: false) { result in
+                switch result {
+                case .success(let bp): fetchedBP = bp
+                case .failure(let err): fetchErr = err
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 30)
+            if let fetchErr { throw fetchErr }
+            guard let bp = fetchedBP,
+                  let model = ProceduralSDFModeler.buildModel(from: bp) else {
+                throw VertexModelerError.emptyBlueprint
+            }
+
+            var matter = MetalMatter()
+            _ = matter.add(text + " " + bp.motif + "の造形が静かに浮かぶ", repeatCount: 64, ink: model.accentInk)
+            matter.state.time = 18.0
+            let r = try MascotRenderer(view: nil, matter: matter, shaderURL: shaderURL)
+            r.style = .pureInkDark
+            r.showOutline = false
+            r.applyCustomModel(model)
+            r.switchedAt = -100
+            r.turnX = 0.16
+            r.turnY = -0.28
+            try r.renderOffscreenPNG(to: outputURL, backdropRGB: (0.98, 0.98, 0.97))
+            print("VERTEX_VERIFY_OK: motif=\(model.displayTitle) english=\(model.englishName) vertices=\(model.vertices.count) samples=\(model.samples.count) out=\(outputURL.path)")
+            NSApp.terminate(nil)
+        } catch {
+            fputs("VERTEX_VERIFY_FAILED: \(error)\n", stderr)
+            exit(1)
+        }
     }
 
     private func runHeadlessVerification(outputDir: URL) {
@@ -204,33 +254,38 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             let matter = Self.seedInitialMatter()
             let r = try MascotRenderer(view: nil, matter: matter, shaderURL: shaderURL)
-            r.style = .smokeAccent
+            r.style = .pureInkDark
+            r.showOutline = false
             r.accentInk = .cyan
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-transparent.png"), backdropRGB: nil)
-            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-on-light.png"), backdropRGB: (0.95, 0.96, 0.98))
+            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-on-light.png"), backdropRGB: (0.97, 0.97, 0.96))
 
             r.changeShape(.bird)
             r.switchedAt = -100
-            r.style = .designAhWhiteRim
+            r.style = .pureInkLight
+            r.showOutline = false
             r.turnY = -0.35
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("bird-on-dark.png"), backdropRGB: (0.09, 0.11, 0.15))
 
             r.changeShape(.butterfly)
             r.switchedAt = -100
-            r.style = .smokeAccent
+            r.style = .pureInkDark
+            r.showOutline = false
             r.accentInk = .pink
             r.turnX = 0.25
-            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("butterfly-on-light.png"), backdropRGB: (0.94, 0.94, 0.96))
+            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("butterfly-on-light.png"), backdropRGB: (0.96, 0.96, 0.95))
 
             r.setFontStyle(.mincho)
             r.changeShape(.jellyfish)
             r.switchedAt = -100
-            r.style = .designAhWhiteRim
+            r.style = .pureInkLight
+            r.showOutline = false
             r.accentInk = .cyan
             r.turnX = 0.12
             r.turnY = -0.22
-            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-mincho.png"), backdropRGB: (0.07, 0.09, 0.13))
+            try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-mincho.png"), backdropRGB: (0.08, 0.10, 0.14))
 
+            r.style = .pureInkDark
             try r.exportSpecimenCard(
                 to: outputDir.appendingPathComponent("specimen-card.png"),
                 eatenToday: 128,
@@ -241,21 +296,26 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 r.setFontStyle(.gothic)
                 r.applyCustomModel(coffee)
                 r.switchedAt = -100
-                r.style = .smokeAccent
-                r.turnX = 0.20
+                r.style = .pureInkDark
+                r.showOutline = false
+                r.turnX = 0.22
                 r.turnY = -0.35
-                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-sdf.png"), backdropRGB: (0.07, 0.09, 0.13))
+                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-sdf.png"), backdropRGB: (0.98, 0.98, 0.97))
+
+                r.showOutline = true
+                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-outline-on.png"), backdropRGB: (0.98, 0.98, 0.97))
             }
             if let cat = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[1]) {
                 r.setFontStyle(.mincho)
                 r.applyCustomModel(cat)
                 r.switchedAt = -100
-                r.style = .designAhWhiteRim
+                r.style = .pureInkLight
+                r.showOutline = false
                 r.turnX = 0.10
                 r.turnY = -0.24
-                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("cat-sdf.png"), backdropRGB: (0.07, 0.09, 0.13))
+                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("cat-sdf.png"), backdropRGB: (0.08, 0.10, 0.14))
             }
-            print("Exported 8 GPU verification PNGs to \(outputDir.path)")
+            print("Exported 9 GPU verification PNGs to \(outputDir.path)")
             NSApp.terminate(nil)
         } catch {
             fputs("Headless verification failed: \(error)\n", stderr)
@@ -379,7 +439,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             let matter = Self.seedInitialMatter()
             renderer = try MascotRenderer(view: canvas, matter: matter, shaderURL: shaderURL)
-            renderer.style = .smokeAccent
+            renderer.style = .pureInkDark
+            renderer.showOutline = showOutline
             renderer.accentInk = .cyan
             renderer.glyphScaleMultiplier = glyphScale
             renderer.onSleepStateChanged = { [weak self] sleeping in
@@ -393,12 +454,10 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 guard let self else { return }
                 self.renderer.poke()
                 self.soundEngine.playPoke()
-                self.flashStatus("\(self.renderer.matter.state.shape.label)")
+                self.flashStatus("\(self.renderer.currentMotifLabel)")
             }
-            canvas.onPet = { [weak self] dx, _ in
-                guard let self else { return }
-                self.renderer.turnY += dx * 0.8
-                self.renderer.triggerPet()
+            canvas.onPet = { [weak self] _, _ in
+                self?.renderer.triggerPet()
             }
             canvas.onDoubleClick = { [weak self] in
                 self?.toggleInputPill()
@@ -552,6 +611,11 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         styleRoot.submenu = styleMenu
         menu.addItem(styleRoot)
 
+        let outlineItem = NSMenuItem(title: "輪郭シルエットを表示", action: #selector(toggleOutline), keyEquivalent: "o")
+        outlineItem.target = self
+        outlineItem.state = showOutline ? .on : .off
+        menu.addItem(outlineItem)
+
         // Font submenu
         let fontRoot = NSMenuItem(title: "フォント", action: nil, keyEquivalent: "")
         let fontMenu = NSMenu()
@@ -572,7 +636,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         hudItem.target = self
         sizeMenu.addItem(hudItem)
         sizeMenu.addItem(.separator())
-        for (label, size) in [("小 (280)", 280), ("中 (380)", 380), ("大 (500)", 500)] {
+        for (label, size) in [("小 (340)", 340), ("中 (460)", 460), ("大 (600)", 600)] {
             let item = NSMenuItem(title: label, action: #selector(selectSize(_:)), keyEquivalent: "")
             item.tag = size
             item.target = self
@@ -711,7 +775,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func ingestText(_ text: String, sourceLabel: String) {
         let charCount = max(1, MetalMatter.split(text).count)
-        let repeats = max(1, min(32, Int(ceil(96.0 / Double(charCount)))))
+        let repeats = max(1, min(64, Int(ceil(260.0 / Double(charCount)))))
         let assoc = association.ingest(text, now: renderer.matter.state.time)
         let explicitShape = MetalShape.inText(text)
         let ink = MetalInk.inText(text) ?? assoc.ink
@@ -928,6 +992,15 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         refreshStatusMenu()
     }
 
+    @objc private func toggleOutline() {
+        showOutline.toggle()
+        UserDefaults.standard.set(showOutline, forKey: "mascotShowOutline")
+        renderer.setShowOutline(showOutline)
+        soundEngine.playPoke()
+        flashStatus(showOutline ? "輪郭 ON" : "輪郭 OFF（純粋文字）")
+        refreshStatusMenu()
+    }
+
     @objc private func selectFontStyle(_ sender: NSMenuItem) {
         let all = MascotFontStyle.allCases
         guard sender.tag >= 0, sender.tag < all.count else { return }
@@ -981,7 +1054,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     private func applyPanelSize(_ nextSize: CGFloat) {
-        let clamped = CGFloat(min(620, max(220, nextSize.rounded())))
+        let clamped = CGFloat(min(680, max(220, nextSize.rounded())))
         currentSize = clamped
         UserDefaults.standard.set(Double(clamped), forKey: "mascotWindowSize")
         var f = panel.frame
@@ -1026,7 +1099,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         wVal.alignment = .right
         wVal.frame = NSRect(x: 222, y: 76, width: 54, height: 18)
 
-        let wSlider = NSSlider(value: Double(currentSize), minValue: 220, maxValue: 620, target: self, action: #selector(windowSizeSliderChanged(_:)))
+        let wSlider = NSSlider(value: Double(currentSize), minValue: 220, maxValue: 680, target: self, action: #selector(windowSizeSliderChanged(_:)))
         wSlider.isContinuous = true
         wSlider.frame = NSRect(x: 92, y: 74, width: 126, height: 22)
 

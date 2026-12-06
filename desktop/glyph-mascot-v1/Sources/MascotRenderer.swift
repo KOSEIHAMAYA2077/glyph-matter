@@ -6,15 +6,15 @@ import UniformTypeIdentifiers
 import simd
 
 enum MascotVisualStyle: Int, CaseIterable {
-    case smokeAccent = 0
-    case designAhWhiteRim = 1
-    case glyphsOnly = 2
+    case pureInkDark = 0
+    case pureInkLight = 1
+    case accentColor = 2
 
     var label: String {
         switch self {
-        case .smokeAccent: return "墨シルエット＋色縁"
-        case .designAhWhiteRim: return "デザインあ・白縁"
-        case .glyphsOnly: return "文字のみ（透明）"
+        case .pureInkDark: return "墨インク (白背景向け)"
+        case .pureInkLight: return "白チョーク (暗背景向け)"
+        case .accentColor: return "アクセント色インク"
         }
     }
 }
@@ -166,6 +166,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     let library: MTLLibrary
     let silhouettePipeline: MTLRenderPipelineState
     let meshSilhouettePipeline: MTLRenderPipelineState
+    let depthOnlySilhouettePipeline: MTLRenderPipelineState
+    let depthOnlyMeshPipeline: MTLRenderPipelineState
     let glyphPipeline: MTLRenderPipelineState
     let depthWriteState: MTLDepthStencilState
     let depthReadState: MTLDepthStencilState
@@ -192,12 +194,16 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var switchedAt = -100.0
     var paused = false
     var hidden = false
-    var style: MascotVisualStyle = .smokeAccent
+    var style: MascotVisualStyle = .pureInkDark
+    var showOutline: Bool = false
     var fontStyle: MascotFontStyle = .gothic
     var accentInk: MetalInk = .cyan
     var pokeBoost: Float = 0
     var feedBoost: Float = 0
     var petJoy: Float = 0
+    var touchGlow: Float = 0
+    var flowPhase: Float = 0
+    var spinPhase: Float = 0
     var sleepFactor: Float = 0
     var idleSleepDelay: Double = 90.0
     private(set) var lastInteractionUptime: Double = ProcessInfo.processInfo.systemUptime
@@ -205,7 +211,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     private var forcedSleep: Bool = false
     var onSleepStateChanged: ((Bool) -> Void)?
     var lastTick: Double?
-    var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 0.80
+    var turnX: Float = 0.14, turnY: Float = -0.28, zoom: Float = 0.78
     var renderedScale: Float = 1
     var renderedFormation: Float = 0
     var renderedDistance: Float = 4.2
@@ -249,6 +255,22 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         meshSilDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
         meshSilDesc.depthAttachmentPixelFormat = .depth32Float
         self.meshSilhouettePipeline = try device.makeRenderPipelineState(descriptor: meshSilDesc)
+
+        let depthSilDesc = MTLRenderPipelineDescriptor()
+        depthSilDesc.vertexFunction = library.makeFunction(name: "silhouetteVertex")
+        depthSilDesc.fragmentFunction = nil
+        depthSilDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        depthSilDesc.colorAttachments[0].writeMask = []
+        depthSilDesc.depthAttachmentPixelFormat = .depth32Float
+        self.depthOnlySilhouettePipeline = try device.makeRenderPipelineState(descriptor: depthSilDesc)
+
+        let depthMeshDesc = MTLRenderPipelineDescriptor()
+        depthMeshDesc.vertexFunction = library.makeFunction(name: "meshSilhouetteVertex")
+        depthMeshDesc.fragmentFunction = nil
+        depthMeshDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        depthMeshDesc.colorAttachments[0].writeMask = []
+        depthMeshDesc.depthAttachmentPixelFormat = .depth32Float
+        self.depthOnlyMeshPipeline = try device.makeRenderPipelineState(descriptor: depthMeshDesc)
 
         let glyphDesc = MTLRenderPipelineDescriptor()
         glyphDesc.vertexFunction = library.makeFunction(name: "glyphVertex")
@@ -461,6 +483,11 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         if paused && !hidden { view?.draw() }
     }
 
+    func setShowOutline(_ show: Bool) {
+        self.showOutline = show
+        if paused && !hidden { view?.draw() }
+    }
+
     func setFontStyle(_ style: MascotFontStyle) {
         guard fontStyle != style else { return }
         fontStyle = style
@@ -510,7 +537,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let scale = renderedScale
         let distance = renderedDistance
         let angleX = turnX + 0.08 * sin(t * 0.045)
-        let angleY = turnY + t * 0.032
+        let angleY = turnY + spinPhase
         let rx = simd_float4x4(columns: ([1,0,0,0],[0,cos(angleX),sin(angleX),0],[0,-sin(angleX),cos(angleX),0],[0,0,0,1]))
         let ry = simd_float4x4(columns: ([cos(angleY),0,-sin(angleY),0],[0,1,0,0],[sin(angleY),0,cos(angleY),0],[0,0,0,1]))
         let rotation = rx * ry
@@ -527,7 +554,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         translation.columns.3.z = -distance
         let density = min(1, max(0, (log2(Float(max(1, n))) - 4) / 5))
         let alignment = 0.98 * density * density * (3 - 2 * density)
-        let baseSize = max(0.115, 0.235 / pow(max(1, Float(n) / 80), 0.08)) * glyphScaleMultiplier
+        let baseSize = max(0.052, 0.098 / pow(max(1, Float(n) / 160), 0.08)) * glyphScaleMultiplier
         let projectionScale = max(1, height) / (2 * tan(Float.pi * 43 / 360))
         let size = baseSize + (104 * distance / projectionScale / scale - baseSize) * renderedSeedFocus
         let word = metalWordPhases(time: matter.state.time, seed: matter.state.seed)
@@ -541,9 +568,9 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             mode: [UInt32(matter.state.shape.rawValue), UInt32(previousShape.rawValue), UInt32(n), matter.state.seed],
             wordSeeds: word.a, wordTime1: word.b, wordTime2: word.c, wordTime3: word.d, wordTime4: word.e,
             previousWordSeeds: previousWord.a, previousWordTime1: previousWord.b, previousWordTime2: previousWord.c, previousWordTime3: previousWord.d, previousWordTime4: previousWord.e,
-            styleParams: [Float(style.rawValue), pokeBoost, Float(Self.gridCols), Float(Self.gridRows)],
+            styleParams: [Float(style.rawValue), showOutline ? 1.0 : 0.0, Float(Self.gridCols), Float(Self.gridRows)],
             accentColor: [acc.x, acc.y, acc.z, 1],
-            juiceParams: [feedBoost, sleepFactor, petJoy, 0],
+            juiceParams: [feedBoost, sleepFactor, touchGlow, flowPhase],
             meshFlags: [isCustomMeshActive ? 1 : 0, customSampleCount, wasCustomMeshActive ? 1 : 0, prevCustomSampleCount]
         )
         let rigUniforms = creatureBank.uniforms(
@@ -559,23 +586,26 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         encoder.label = "Mascot 2-Pass Silhouette & Glyphs"
         encoder.setCullMode(.none)
 
-        if style != .glyphsOnly {
-            if isCustomMeshActive, let customVertexBuffer, customVertexCount > 0 {
-                encoder.setRenderPipelineState(meshSilhouettePipeline)
-                encoder.setDepthStencilState(depthWriteState)
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-                encoder.setVertexBuffer(customVertexBuffer, offset: 0, index: 1)
+        let useDepthOnly = !showOutline
+        if isCustomMeshActive, let customVertexBuffer, customVertexCount > 0 {
+            encoder.setRenderPipelineState(useDepthOnly ? depthOnlyMeshPipeline : meshSilhouettePipeline)
+            encoder.setDepthStencilState(depthWriteState)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+            encoder.setVertexBuffer(customVertexBuffer, offset: 0, index: 1)
+            if !useDepthOnly {
                 encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: customVertexCount)
-            } else if let partBuffer, partCount > 0 {
-                encoder.setRenderPipelineState(silhouettePipeline)
-                encoder.setDepthStencilState(depthWriteState)
-                encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-                encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
-                encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
-                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.gridCols * Self.gridRows * 6, instanceCount: partCount)
             }
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: customVertexCount)
+        } else if let partBuffer, partCount > 0 {
+            encoder.setRenderPipelineState(useDepthOnly ? depthOnlySilhouettePipeline : silhouettePipeline)
+            encoder.setDepthStencilState(depthWriteState)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+            encoder.setVertexBytes(&rigUniforms, length: MemoryLayout<MetalCreatureUniforms>.stride, index: 2)
+            encoder.setVertexBuffer(partBuffer, offset: 0, index: 3)
+            if !useDepthOnly {
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<MascotUniforms>.stride, index: 0)
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Self.gridCols * Self.gridRows * 6, instanceCount: partCount)
         }
 
         encoder.setRenderPipelineState(glyphPipeline)
@@ -605,12 +635,21 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         renderedScale += (currentGrowth() - renderedScale) * easing
         renderedFormation += (formation() - renderedFormation) * easing
         renderedSeedFocus += (exp(-Float(max(0, displayed.count - 1)) / 18) - renderedSeedFocus) * easing
-        pokeBoost *= Float(exp(-dt * 3.8))
+        pokeBoost *= Float(exp(-dt * 1.6))
         if pokeBoost < 0.005 { pokeBoost = 0 }
-        feedBoost *= Float(exp(-dt * 4.5))
+        feedBoost *= Float(exp(-dt * 3.2))
         if feedBoost < 0.005 { feedBoost = 0 }
-        petJoy *= Float(exp(-dt * 2.8))
+        petJoy *= Float(exp(-dt * 1.4))
         if petJoy < 0.005 { petJoy = 0 }
+
+        let targetGlow = min(1.0, max(petJoy, pokeBoost))
+        touchGlow += (targetGlow - touchGlow) * Float(1 - exp(-dt * 4.5))
+        if touchGlow < 0.003 && targetGlow == 0 { touchGlow = 0 }
+
+        if !paused {
+            flowPhase += Float(dt) * (0.42 + 2.6 * petJoy + 2.4 * pokeBoost + 1.6 * feedBoost)
+            spinPhase += Float(dt) * (0.042 + 0.52 * petJoy + 0.68 * pokeBoost)
+        }
 
         let shouldSleep = forcedSleep || ((start - lastInteractionUptime) >= idleSleepDelay)
         if shouldSleep != isSleeping {
@@ -631,7 +670,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         renderedDistance = max(renderedDistance, minimumFramingDistance(scale: renderedScale, formation: renderedFormation, width: bw, height: bh) * zoom)
 
         let age = matter.state.time - (matter.state.batches.last?.at ?? -100)
-        let preferred = (age < 3.8 || pokeBoost > 0.05 || feedBoost > 0.05 || petJoy > 0.05) ? 30 : 20
+        let preferred = (age < 3.8 || touchGlow > 0.03 || feedBoost > 0.03) ? 30 : 24
         if view.preferredFramesPerSecond != preferred { view.preferredFramesPerSecond = preferred }
 
         guard let command = queue.makeCommandBuffer(),
@@ -735,29 +774,40 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { throw MetalLabError.bufferFailure }
 
+        let lightPaper = (style == .pureInkDark)
         let creatureImage = try renderOffscreenCGImage(width: 880, height: 880, backdropRGB: nil)
         let acc = accentInk.rgb
-        let accentCG = CGColor(red: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 1.0)
+        let accentCG = lightPaper
+            ? CGColor(red: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
+            : CGColor(red: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 1.0)
 
-        // Deep obsidian museum card background
-        ctx.setFillColor(red: 0.032, green: 0.041, blue: 0.068, alpha: 1.0)
+        // Museum card background (warm editorial paper for dark ink, deep slate for chalk/glass)
+        if lightPaper {
+            ctx.setFillColor(red: 0.961, green: 0.957, blue: 0.937, alpha: 1.0)
+        } else {
+            ctx.setFillColor(red: 0.032, green: 0.041, blue: 0.068, alpha: 1.0)
+        }
         ctx.fill(CGRect(x: 0, y: 0, width: cardW, height: cardH))
 
         // Outer & inner hairline architectural frame
-        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.16)
+        ctx.setStrokeColor(red: lightPaper ? 0 : 1, green: lightPaper ? 0 : 1, blue: lightPaper ? 0 : 1, alpha: lightPaper ? 0.14 : 0.16)
         ctx.setLineWidth(2)
         ctx.stroke(CGRect(x: 36, y: 36, width: cardW - 72, height: cardH - 72))
 
         // Header divider & specimen stage frame
         let stageRect = CGRect(x: 100, y: 310, width: 880, height: 880)
-        ctx.setFillColor(red: 0.045, green: 0.058, blue: 0.095, alpha: 1.0)
+        if lightPaper {
+            ctx.setFillColor(red: 0.985, green: 0.983, blue: 0.972, alpha: 1.0)
+        } else {
+            ctx.setFillColor(red: 0.045, green: 0.058, blue: 0.095, alpha: 1.0)
+        }
         ctx.fill(stageRect)
-        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.12)
+        ctx.setStrokeColor(red: lightPaper ? 0 : 1, green: lightPaper ? 0 : 1, blue: lightPaper ? 0 : 1, alpha: 0.12)
         ctx.setLineWidth(1.5)
         ctx.stroke(stageRect)
 
         // Subtle crosshairs inside the specimen stage
-        ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.06)
+        ctx.setStrokeColor(red: lightPaper ? 0 : 1, green: lightPaper ? 0 : 1, blue: lightPaper ? 0 : 1, alpha: 0.06)
         ctx.setLineWidth(1)
         ctx.move(to: CGPoint(x: stageRect.midX, y: stageRect.minY + 24))
         ctx.addLine(to: CGPoint(x: stageRect.midX, y: stageRect.maxY - 24))
@@ -789,25 +839,33 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let shapeNo = isCustomMeshActive ? "SDF" : String(format: "%02d", matter.state.shape.rawValue + 1)
 
         // Top metadata bar (CGContext y=0 is bottom)
-        drawText("GLYPH MATTER // SPECIMEN \(shapeNo)", CGPoint(x: 72, y: 1244), 22, false, NSColor(white: 0.88, alpha: 0.9))
-        drawText(stamp, CGPoint(x: 785, y: 1244), 20, false, NSColor(white: 0.65, alpha: 0.85))
+        let metaColor = lightPaper ? NSColor(white: 0.22, alpha: 0.9) : NSColor(white: 0.88, alpha: 0.9)
+        let stampColor = lightPaper ? NSColor(white: 0.42, alpha: 0.85) : NSColor(white: 0.65, alpha: 0.85)
+        drawText("GLYPH MATTER // SPECIMEN \(shapeNo)", CGPoint(x: 72, y: 1244), 22, false, metaColor)
+        drawText(stamp, CGPoint(x: 785, y: 1244), 20, false, stampColor)
 
         // Main Japanese + English creature title
-        let titleColor = NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
+        let titleColor = lightPaper
+            ? NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
+            : NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
         drawText("\(currentMotifLabel)  —  \(currentMotifEnglish.uppercased())", CGPoint(x: 100, y: 222), 46, true, titleColor)
 
         // Subtitle: Font + Style
-        let subColor = NSColor(calibratedRed: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 0.92)
+        let subColor = lightPaper
+            ? NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.44, alpha: 0.95)
+            : NSColor(calibratedRed: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 0.92)
         drawText("\(style.label)  /  \(fontStyle.label)", CGPoint(x: 100, y: 178), 21, false, subColor)
 
         // Corpus strip: recent non-seed characters digested today
         let corpusChars = displayed.filter { $0.id > 0 }.prefix(28).map(\.text).joined()
         let corpusText = corpusChars.isEmpty ? "（まだ言葉は食べていません）" : corpusChars
-        drawText("CORPUS: \(corpusText)", CGPoint(x: 100, y: 132), 20, true, NSColor(white: 0.82, alpha: 0.9))
+        let corpusColor = lightPaper ? NSColor(white: 0.26, alpha: 0.9) : NSColor(white: 0.82, alpha: 0.9)
+        drawText("CORPUS: \(corpusText)", CGPoint(x: 100, y: 132), 20, true, corpusColor)
 
         // Bottom KPI row
         let statsText = "GATHERED: \(eatenToday) 文字   |   ACTIVE GLYPHS: \(displayed.count)   |   FORMS: \(visitedShapes.count)/\(MetalShape.allCases.count)"
-        drawText(statsText, CGPoint(x: 100, y: 80), 20, false, NSColor(white: 0.62, alpha: 0.9))
+        let kpiColor = lightPaper ? NSColor(white: 0.40, alpha: 0.9) : NSColor(white: 0.62, alpha: 0.9)
+        drawText(statsText, CGPoint(x: 100, y: 80), 20, false, kpiColor)
 
         guard let cardImage = ctx.makeImage() else { throw MetalLabError.bufferFailure }
         try writePNG(cardImage, to: url)

@@ -72,7 +72,12 @@ enum MascotTestRunner {
                 return
             }
             assertTrue(model.vertices.count >= 300, "mesh vertex count sufficient for \(bp.englishName)")
-            assertTrue(model.samples.count == ProceduralSDFModeler.sampleTargetCount, "surface sample count matches target for \(bp.englishName)")
+            assertTrue(model.samples.count >= 400 && model.samples.count <= ProceduralSDFModeler.sampleTargetCount, "flow sample count within bounds for \(bp.englishName)")
+            for s in model.samples {
+                let bStart = Int(s.position.w + 0.5)
+                let bLen = Int(s.normal.w + 0.5)
+                assertTrue(bStart >= 0 && bLen >= 1 && bStart + bLen <= model.samples.count, "valid elevation flow band metadata for \(bp.englishName)")
+            }
             var maxRad: Float = 0
             for v in model.vertices {
                 let p = SIMD3<Float>(v.position.x, v.position.y, v.position.z)
@@ -103,8 +108,8 @@ enum MascotTestRunner {
         }
         assertTrue(parsedSkip.skip == true, "skip flag decoded")
 
-        assertTrue(VertexModelerClient.defaultModel == "gemini-4-hydrogen", "default model is gemini-4-hydrogen")
-        assertTrue(VertexModelerClient.supportedModels.contains("gemini-4-hydrogen"), "hydrogen in supportedModels")
+        assertTrue(VertexModelerClient.defaultModel == "gemini-3.8-flash", "default model is live-verified gemini-3.8-flash")
+        assertTrue(VertexModelerClient.supportedModels.contains("gemini-3.8-flash"), "3.8-flash in supportedModels")
 
         let thoughtResponse = #"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking about coordinates..."},{"text":"{\"motif\":\"塔\",\"englishName\":\"tower\",\"accentInk\":\"cyan\",\"skip\":false,\"primitives\":[{\"kind\":\"cone\",\"pos\":[0,0,0],\"size\":[0.5,0.9,0.05]}]}"}]}}]}"#
         guard let extracted = try? VertexModelerClient.extractCandidateText(from: Data(thoughtResponse.utf8)),

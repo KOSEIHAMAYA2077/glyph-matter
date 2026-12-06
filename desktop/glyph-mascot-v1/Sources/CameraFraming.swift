@@ -29,7 +29,7 @@ enum MetalCameraFraming {
                                       previous: MetalShape, sinceSwitch: Float) -> (Float, Float) {
         let h = max(1, height), tangent = tan(Float.pi * 43 / 360)
         let focus = min(1, max(0, seedFocus))
-        let baseSize = max(0.11, 0.23 / pow(max(1, Float(count) / 80), 0.08))
+        let baseSize = max(0.052, 0.098 / pow(max(1, Float(count) / 160), 0.08))
         let quadFactor: Float = 1.06 / sqrt(2)
         let fixedQuadRadius = baseSize * (1 - focus) * quadFactor * scale
         let distanceQuadFactor = 104 / (h / (2 * tangent)) * focus * quadFactor
