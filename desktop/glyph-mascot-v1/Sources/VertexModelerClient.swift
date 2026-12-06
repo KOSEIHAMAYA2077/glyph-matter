@@ -372,8 +372,8 @@ final class VertexModelerClient {
 
         Output ONLY valid JSON matching:
         {
-          "motif": "日本語の基本モチーフ名（2〜8文字、例: 猫, コーヒー, 東京タワー）",
-          "variant": "姿勢や文脈を表すラベル（2〜8文字、例: 丸まる, 跳ぶ, アイス, 夜）",
+          "motif": "日本語の基本名詞カテゴリ（2〜6文字。修飾語はvariantへ。例: 猫, コーヒー, 東京タワー, タイプライター）",
+          "variant": "姿勢・状態・文脈（2〜8文字、例: 丸まる, ジャンプ, ホット, アイス, 夜, レトロ）",
           "englishName": "snake_case_english_name",
           "accentInk": "cyan" | "yellow" | "pink" | "red" | "green" | "blue" | "purple" | "white",
           "skip": false,
@@ -410,7 +410,7 @@ final class VertexModelerClient {
             return
         }
 
-        var req = URLRequest(url: url, timeoutInterval: 20.0)
+        var req = URLRequest(url: url, timeoutInterval: 45.0)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")

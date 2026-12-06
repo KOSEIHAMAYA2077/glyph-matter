@@ -129,7 +129,20 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let saved = UserDefaults.standard.double(forKey: "mascotGlyphScale")
         return saved >= 0.4 ? Float(min(1.5, max(0.60, saved))) : 0.90
     }()
-    var showOutline: Bool = UserDefaults.standard.bool(forKey: "mascotShowOutline")
+    var outlineMode: MascotOutlineMode = {
+        if UserDefaults.standard.object(forKey: "mascotOutlineMode") != nil {
+            return MascotOutlineMode(rawValue: UserDefaults.standard.integer(forKey: "mascotOutlineMode")) ?? .autoAdaptive
+        }
+        return .autoAdaptive
+    }()
+    var fontStyle: MascotFontStyle = {
+        if UserDefaults.standard.object(forKey: "mascotFontStyle") != nil {
+            let idx = UserDefaults.standard.integer(forKey: "mascotFontStyle")
+            let all = MascotFontStyle.allCases
+            if idx >= 0 && idx < all.count { return all[idx] }
+        }
+        return .gothic
+    }()
     var sizePanel: NSPanel?
     var windowSizeSlider: NSSlider?
     var windowSizeLabel: NSTextField?
@@ -232,7 +245,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             matter.state.time = 18.0
             let r = try MascotRenderer(view: nil, matter: matter, shaderURL: shaderURL)
             r.style = .pureInkDark
-            r.showOutline = false
+            r.outlineMode = .off
             r.applyCustomModel(model)
             r.switchedAt = -100
             r.turnX = 0.16
@@ -255,7 +268,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             let matter = Self.seedInitialMatter()
             let r = try MascotRenderer(view: nil, matter: matter, shaderURL: shaderURL)
             r.style = .pureInkDark
-            r.showOutline = false
+            r.outlineMode = .off
             r.accentInk = .cyan
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-transparent.png"), backdropRGB: nil)
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("jellyfish-on-light.png"), backdropRGB: (0.97, 0.97, 0.96))
@@ -263,14 +276,14 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             r.changeShape(.bird)
             r.switchedAt = -100
             r.style = .pureInkLight
-            r.showOutline = false
+            r.outlineMode = .off
             r.turnY = -0.35
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("bird-on-dark.png"), backdropRGB: (0.09, 0.11, 0.15))
 
             r.changeShape(.butterfly)
             r.switchedAt = -100
             r.style = .pureInkDark
-            r.showOutline = false
+            r.outlineMode = .off
             r.accentInk = .pink
             r.turnX = 0.25
             try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("butterfly-on-light.png"), backdropRGB: (0.96, 0.96, 0.95))
@@ -279,7 +292,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             r.changeShape(.jellyfish)
             r.switchedAt = -100
             r.style = .pureInkLight
-            r.showOutline = false
+            r.outlineMode = .off
             r.accentInk = .cyan
             r.turnX = 0.12
             r.turnY = -0.22
@@ -297,20 +310,21 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 r.applyCustomModel(coffee)
                 r.switchedAt = -100
                 r.style = .pureInkDark
-                r.showOutline = false
+                r.outlineMode = .off
                 r.turnX = 0.22
                 r.turnY = -0.35
                 try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-sdf.png"), backdropRGB: (0.98, 0.98, 0.97))
 
-                r.showOutline = true
-                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-outline-on.png"), backdropRGB: (0.98, 0.98, 0.97))
+                r.style = .pureInkLight
+                r.outlineMode = .softVeil
+                try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("coffee-cup-outline-on.png"), backdropRGB: (0.24, 0.34, 0.25))
             }
             if let cat = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[1]) {
                 r.setFontStyle(.mincho)
                 r.applyCustomModel(cat)
                 r.switchedAt = -100
                 r.style = .pureInkLight
-                r.showOutline = false
+                r.outlineMode = .off
                 r.turnX = 0.10
                 r.turnY = -0.24
                 try r.renderOffscreenPNG(to: outputDir.appendingPathComponent("cat-sdf.png"), backdropRGB: (0.08, 0.10, 0.14))
@@ -447,7 +461,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             }
             renderer = try MascotRenderer(view: canvas, matter: matter, shaderURL: shaderURL)
             renderer.style = initialStyle
-            renderer.showOutline = showOutline
+            renderer.outlineMode = outlineMode
+            renderer.setFontStyle(fontStyle)
             renderer.accentInk = .cyan
             renderer.glyphScaleMultiplier = glyphScale
             renderer.onSleepStateChanged = { [weak self] sleeping in
@@ -618,10 +633,17 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         styleRoot.submenu = styleMenu
         menu.addItem(styleRoot)
 
-        let outlineItem = NSMenuItem(title: "輪郭シルエットを表示", action: #selector(toggleOutline), keyEquivalent: "o")
-        outlineItem.target = self
-        outlineItem.state = showOutline ? .on : .off
-        menu.addItem(outlineItem)
+        let outlineRoot = NSMenuItem(title: "輪郭・背景分離", action: nil, keyEquivalent: "")
+        let outlineMenu = NSMenu()
+        for mode in MascotOutlineMode.allCases {
+            let item = NSMenuItem(title: mode.label, action: #selector(selectOutlineMode(_:)), keyEquivalent: "")
+            item.tag = mode.rawValue
+            item.target = self
+            item.state = (outlineMode == mode) ? .on : .off
+            outlineMenu.addItem(item)
+        }
+        outlineRoot.submenu = outlineMenu
+        menu.addItem(outlineRoot)
 
         // Font submenu
         let fontRoot = NSMenuItem(title: "フォント", action: nil, keyEquivalent: "")
@@ -838,11 +860,17 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                             self.sculptBlueprintInBackground(blueprint, statusTag: "造形")
                         }
                     case .failure(let err):
+                        let isTimeout = (err as? URLError)?.code == .timedOut
+                            || err.localizedDescription.lowercased().contains("timed out")
+                        let errLabel = isTimeout ? "AIタイムアウト" : "AI失敗"
                         if let offlineSDF {
-                            self.sculptBlueprintInBackground(offlineSDF, statusTag: "造形")
+                            DispatchQueue.main.async {
+                                self.flashStatus("\(errLabel)→ローカル造形")
+                            }
+                            self.sculptBlueprintInBackground(offlineSDF, statusTag: "\(errLabel)→ローカル")
                         } else if isManual {
                             DispatchQueue.main.async {
-                                self.flashStatus("AI造形エラー: \(err.localizedDescription)")
+                                self.flashStatus("AI造形失敗: \(err.localizedDescription)")
                             }
                         }
                     }
@@ -1006,12 +1034,13 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         refreshStatusMenu()
     }
 
-    @objc private func toggleOutline() {
-        showOutline.toggle()
-        UserDefaults.standard.set(showOutline, forKey: "mascotShowOutline")
-        renderer.setShowOutline(showOutline)
+    @objc private func selectOutlineMode(_ sender: NSMenuItem) {
+        guard let mode = MascotOutlineMode(rawValue: sender.tag) else { return }
+        outlineMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "mascotOutlineMode")
+        renderer.setOutlineMode(mode)
         soundEngine.playPoke()
-        flashStatus(showOutline ? "輪郭 ON" : "輪郭 OFF（純粋文字）")
+        flashStatus(mode.label)
         refreshStatusMenu()
     }
 
@@ -1019,6 +1048,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let all = MascotFontStyle.allCases
         guard sender.tag >= 0, sender.tag < all.count else { return }
         let style = all[sender.tag]
+        fontStyle = style
+        UserDefaults.standard.set(sender.tag, forKey: "mascotFontStyle")
         renderer.setFontStyle(style)
         soundEngine.playPoke()
         flashStatus(style.label)

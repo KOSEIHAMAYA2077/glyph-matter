@@ -19,6 +19,31 @@ enum MascotVisualStyle: Int, CaseIterable {
     }
 }
 
+enum MascotOutlineMode: Int, CaseIterable {
+    case autoAdaptive = 0
+    case softVeil = 1
+    case alwaysOn = 2
+    case off = 3
+
+    var label: String {
+        switch self {
+        case .autoAdaptive: return "自動（薄影＋操作時輪郭）"
+        case .softVeil: return "薄影のみ（文字主体）"
+        case .alwaysOn: return "輪郭つねに表示"
+        case .off: return "完全に文字のみ（OFF）"
+        }
+    }
+
+    var shaderValue: Float {
+        switch self {
+        case .off: return 0.0
+        case .softVeil: return 1.0
+        case .autoAdaptive: return 2.0
+        case .alwaysOn: return 3.0
+        }
+    }
+}
+
 enum MascotFontStyle: String, CaseIterable {
     case gothic
     case mincho
@@ -195,7 +220,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var paused = false
     var hidden = false
     var style: MascotVisualStyle = .pureInkLight
-    var showOutline: Bool = false
+    var outlineMode: MascotOutlineMode = .autoAdaptive
     var fontStyle: MascotFontStyle = .gothic
     var accentInk: MetalInk = .cyan
     var pokeBoost: Float = 0
@@ -483,8 +508,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         if paused && !hidden { view?.draw() }
     }
 
-    func setShowOutline(_ show: Bool) {
-        self.showOutline = show
+    func setOutlineMode(_ mode: MascotOutlineMode) {
+        self.outlineMode = mode
         if paused && !hidden { view?.draw() }
     }
 
@@ -537,7 +562,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let scale = renderedScale
         let distance = renderedDistance
         let angleX = turnX + 0.08 * sin(t * 0.045)
-        let angleY = turnY + spinPhase
+        let angleY = turnY + (isCustomMeshActive ? 0.62 * sin(spinPhase) : spinPhase)
         let rx = simd_float4x4(columns: ([1,0,0,0],[0,cos(angleX),sin(angleX),0],[0,-sin(angleX),cos(angleX),0],[0,0,0,1]))
         let ry = simd_float4x4(columns: ([cos(angleY),0,-sin(angleY),0],[0,1,0,0],[sin(angleY),0,cos(angleY),0],[0,0,0,1]))
         let rotation = rx * ry
@@ -568,7 +593,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             mode: [UInt32(matter.state.shape.rawValue), UInt32(previousShape.rawValue), UInt32(n), matter.state.seed],
             wordSeeds: word.a, wordTime1: word.b, wordTime2: word.c, wordTime3: word.d, wordTime4: word.e,
             previousWordSeeds: previousWord.a, previousWordTime1: previousWord.b, previousWordTime2: previousWord.c, previousWordTime3: previousWord.d, previousWordTime4: previousWord.e,
-            styleParams: [Float(style.rawValue), showOutline ? 1.0 : 0.0, Float(Self.gridCols), Float(Self.gridRows)],
+            styleParams: [Float(style.rawValue), outlineMode.shaderValue, Float(Self.gridCols), Float(Self.gridRows)],
             accentColor: [acc.x, acc.y, acc.z, 1],
             juiceParams: [feedBoost, sleepFactor, touchGlow, flowPhase],
             meshFlags: [isCustomMeshActive ? 1 : 0, customSampleCount, wasCustomMeshActive ? 1 : 0, prevCustomSampleCount]
@@ -586,7 +611,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         encoder.label = "Mascot 2-Pass Silhouette & Glyphs"
         encoder.setCullMode(.none)
 
-        let useDepthOnly = !showOutline
+        let useDepthOnly = (outlineMode == .off)
         if isCustomMeshActive, let customVertexBuffer, customVertexCount > 0 {
             encoder.setRenderPipelineState(useDepthOnly ? depthOnlyMeshPipeline : meshSilhouettePipeline)
             encoder.setDepthStencilState(depthWriteState)

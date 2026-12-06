@@ -388,20 +388,30 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
     float sleepDim = mix(1.0, 0.65, u.juiceParams.y);
     float edge = smoothstep(0.32, 0.78, rim);
 
+    // u.styleParams.y: 0=off, 1=softVeil, 2=autoAdaptive (veil + morph/touch rim), 3=alwaysOn
+    float rimWeight = 0.0;
+    if (u.styleParams.y >= 2.5) {
+        rimWeight = 1.0;
+    } else if (u.styleParams.y >= 1.5) {
+        float morphReveal = 1.0 - smoothstep(0.6, 3.2, max(0.0, u.body.x - u.params.z));
+        rimWeight = clamp(max(morphReveal, u.juiceParams.z), 0.0, 1.0);
+    }
+    float rimFactor = edge * rimWeight;
+
     if (u.styleParams.x < 0.5) {
-        // Light desktop outline: subtle sumi mist fill + sharp dark rim
+        // Light desktop: subtle 8% sumi mist veil + optional dark rim
         float3 mistBase = float3(0.14, 0.17, 0.22);
         float3 rimCol = mix(float3(0.08, 0.10, 0.14), u.accentColor.rgb * 0.65, u.juiceParams.z * 0.55);
-        float3 col = mix(mistBase, rimCol, edge);
-        float alpha = mix(0.08, 0.52, edge) * sleepDim;
+        float3 col = mix(mistBase, rimCol, rimFactor);
+        float alpha = mix(0.08, 0.52, rimFactor) * sleepDim;
         return float4(col, alpha);
     }
 
-    // Dark desktop outline: soft smoked obsidian volume + clean rim
-    float3 baseCol = float3(0.04, 0.05, 0.08) * sleepDim;
+    // Dark/busy desktop: soft 26% dark veil behind floating glyphs + optional clean rim
+    float3 baseCol = float3(0.03, 0.04, 0.07) * sleepDim;
     float3 rimCol = clamp(mix(float3(0.92, 0.95, 1.0), u.accentColor.rgb, u.styleParams.x >= 1.5 ? 0.65 : 0.30 * u.juiceParams.z) * sleepDim, 0.0, 1.0);
-    float3 col = mix(baseCol, rimCol, edge);
-    float alpha = mix(0.22, 0.72, edge) * sleepDim;
+    float3 col = mix(baseCol, rimCol, rimFactor);
+    float alpha = mix(0.26, 0.72, rimFactor) * sleepDim;
     return float4(col, alpha);
 }
 
