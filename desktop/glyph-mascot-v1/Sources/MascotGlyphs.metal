@@ -15,6 +15,7 @@ struct Uniforms {
     float4 accentColor; // rgb: accent color, w: morphDurationSeconds
     float4 juiceParams; // x: feedBoost, y: sleepFactor, z: touchGlow, w: flowPhase
     uint4 meshFlags;    // x: customActive, y: customSampleCount, z: prevCustomActive, w: prevSampleCount
+    float4 atmosphereParams; // x: kind (0=none, 1=rain, 2=snow, 3=meteor, 4=petals, 5=steam), y: intensity
 };
 struct MeshVertex { float4 position; float4 normal; };
 struct SurfaceSample { float4 position; float4 normal; float4 tangentU; float4 tangentV; };
@@ -518,6 +519,61 @@ vertex Raster glyphVertex(
     GlyphInstance g = instances[instanceID];
     float t = u.body.x, age = t - g.material.z;
     bool isContour = (g.identity.w & 1u) != 0u;
+
+    uint atmoKind = uint(u.atmosphereParams.x + 0.5);
+    bool isAtmoGlyph = (atmoKind != 0u) && (g.identity.x > 0u) && ((g.identity.x % 7u) == 0u) && (u.mode.z > 24u) && (u.body.z > 0.35);
+    if (isAtmoGlyph) {
+        float r1 = randomUnit(g.identity.x * 2654435761u + 11u);
+        float r2 = randomUnit(g.identity.x * 1597334677u + 37u);
+        float r3 = randomUnit(g.identity.x * 3266489917u + 73u);
+        float speed = (atmoKind == 1u) ? 0.58 : (atmoKind == 3u) ? 0.72 : (atmoKind == 2u) ? 0.16 : 0.24;
+        float cyc = fract(t * speed + r1);
+        float atmoFade = smoothstep(0.0, 0.18, cyc) * (1.0 - smoothstep(0.76, 1.0, cyc));
+        float3 localP;
+        float3 atmoTint = float3(1.0);
+        float2 aspectScale = float2(0.86, 0.86);
+
+        if (atmoKind == 1u) {
+            // Slanted falling rain glyphs
+            localP = float3((r2 - 0.5) * 2.4 - 0.45 * (cyc - 0.5), 1.55 - 3.0 * cyc, (r3 - 0.5) * 2.1);
+            aspectScale = float2(0.72, 1.15);
+            atmoTint = (u.styleParams.x < 0.5) ? float3(0.14, 0.24, 0.38) : float3(0.74, 0.88, 1.0);
+        } else if (atmoKind == 2u) {
+            // Drifting gentle snow glyphs
+            float sway = sin(t * 1.1 + r1 * TAU) * 0.18;
+            localP = float3((r2 - 0.5) * 2.4 + sway, 1.50 - 2.85 * cyc, (r3 - 0.5) * 2.2 + cos(t * 0.9 + r2 * TAU) * 0.14);
+            aspectScale = float2(0.80, 0.80);
+            atmoTint = (u.styleParams.x < 0.5) ? float3(0.24, 0.30, 0.40) : float3(0.95, 0.98, 1.0);
+        } else if (atmoKind == 3u) {
+            // Diagonal meteor / comet wake trailing upward-right behind diving meteor
+            float spread = (r2 - 0.5) * (0.28 + 0.65 * cyc);
+            localP = float3(-0.15 + 1.65 * cyc + spread, -0.10 + 1.55 * cyc + (r3 - 0.5) * 0.42, (r3 - 0.5) * 0.85);
+            aspectScale = float2(0.84, 0.84);
+            atmoTint = mix(float3(1.0, 0.84, 0.36), float3(0.95, 0.36, 0.18), cyc);
+        } else if (atmoKind == 4u) {
+            // Fluttering blossom petals / leaves across diagonal breeze
+            localP = float3(-1.35 + 2.70 * cyc, 1.25 - 2.45 * cyc + sin(t * 1.6 + r1 * TAU) * 0.16, (r3 - 0.5) * 2.0);
+            aspectScale = float2(0.84, 0.84);
+            atmoTint = mix(u.accentColor.rgb, float3(1.0, 0.78, 0.88), 0.45);
+        } else {
+            // Curling steam / aroma rising gently above the silhouette
+            float curl = sin(t * 1.4 + r1 * TAU + cyc * 3.0) * 0.16;
+            localP = float3((r2 - 0.5) * 0.95 + curl, 0.42 + 1.18 * cyc, (r3 - 0.5) * 0.95 + cos(t * 1.1 + r2 * TAU) * 0.12);
+            aspectScale = float2(0.82, 0.82);
+            atmoTint = (u.styleParams.x < 0.5) ? float3(0.22, 0.28, 0.36) : mix(float3(0.86, 0.93, 1.0), u.accentColor.rgb, 0.28);
+        }
+
+        float3 worldP = (u.rotation * float4(localP * u.body.y * 0.85, 1.0)).xyz;
+        float2 qAtmo = quad[vertexID] * u.body.w * aspectScale * u.body.y;
+        float3 offset = float3(qAtmo.x, qAtmo.y, 0.0);
+        Raster out;
+        out.position = u.viewProjection * float4(worldP + offset, 1.0);
+        out.uv = g.atlasRect.xy + float2(quad[vertexID].x + .5, .5 - quad[vertexID].y) * g.atlasRect.zw;
+        out.ink = atmoTint;
+        out.light = clamp(atmoFade * 0.82 * u.atmosphereParams.y * mix(1.0, 0.55, u.juiceParams.y), 0.0, 1.0);
+        out.isContour = 0.0;
+        return out;
+    }
 
     Frame f;
     float gapFade = 1.0;

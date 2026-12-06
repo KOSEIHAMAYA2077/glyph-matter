@@ -103,6 +103,7 @@ struct MascotUniforms {
     var accentColor: SIMD4<Float> = [0.22, 0.88, 1.0, 1.0]
     var juiceParams: SIMD4<Float> = .zero
     var meshFlags: SIMD4<UInt32> = .zero
+    var atmosphereParams: SIMD4<Float> = .zero
 }
 
 final class MascotAtlas {
@@ -605,6 +606,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let word = metalWordPhases(time: matter.state.time, seed: matter.state.seed)
         let previousWord = metalWordPhases(time: switchedAt, seed: matter.state.seed)
         let acc = accentInk.rgb
+        let atmo: MascotAtmosphere = isCustomMeshActive ? (customModel?.atmosphere ?? .none) : .none
         let uniforms = MascotUniforms(
             viewProjection: projection * translation,
             rotation: rotation,
@@ -616,7 +618,8 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             styleParams: [Float(style.rawValue), outlineMode.shaderValue, Float(Self.gridCols), Float(Self.gridRows)],
             accentColor: [acc.x, acc.y, acc.z, morphDuration],
             juiceParams: [feedBoost, sleepFactor, touchGlow, flowPhase],
-            meshFlags: [isCustomMeshActive ? 1 : 0, customSampleCount, wasCustomMeshActive ? 1 : 0, prevCustomSampleCount]
+            meshFlags: [isCustomMeshActive ? 1 : 0, customSampleCount, wasCustomMeshActive ? 1 : 0, prevCustomSampleCount],
+            atmosphereParams: [Float(atmo.rawValue), atmo == .none ? 0.0 : 1.0, 0, 0]
         )
         let rigUniforms = creatureBank.uniforms(
             shape: matter.state.shape, previous: previousShape,

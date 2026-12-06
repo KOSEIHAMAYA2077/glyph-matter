@@ -309,9 +309,42 @@ enum MascotTestRunner {
         assertTrue(VertexModelerClient.fallbackFastModel(for: "gemini-3.8-flash") == nil, "fast model does not self-hedge")
 
         let meshStart = ProcessInfo.processInfo.systemUptime
-        let _ = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[0])
-        let meshMs = (ProcessInfo.processInfo.systemUptime - meshStart) * 1000.0
-        print(String(format: "Parallel compiled SDF build benchmark (coffee_cup): %.1f ms", meshMs))
+        let builtCup = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[0])
+        let cupMs = (ProcessInfo.processInfo.systemUptime - meshStart) * 1000.0
+        let catStart = ProcessInfo.processInfo.systemUptime
+        let builtCat = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[1])
+        let catMs = (ProcessInfo.processInfo.systemUptime - catStart) * 1000.0
+        assertTrue(builtCup != nil && builtCat != nil, "64^3 showcase cup & cat built cleanly")
+        print(String(format: "64^3 Coarse-to-fine SDF build benchmark: coffee_cup=%.1f ms, cat=%.1f ms", cupMs, catMs))
+
+        // 15. Expressive SDF grammar (lathe, tube, prism, repeatRadial, repeatLinear, shell, poseRot, atmosphere)
+        let tiltedUmbrellaJSON = #"{"m":"傘","v":"斜め雨","e":"tilted_umbrella","c":"cyan","s":false,"r":"","pr":[8,0,-24],"at":"rain","p":[["lv","u",0.04,0,0.2,0,0,0,0,0.82,0.42,0,0,{"pts":[0.01,0.42,0.52,0.34,0.82,0.05],"sh":0.03}],["tb","u",0.02,0,0.2,0,0,0,0,0.02,0.015,0,0,{"pts":[0.02,0.42,0,0.48,0.35,0,0.80,0.05,0],"rr":8}],["tb","su",0.03,0,0,0,0,0,0,0.026,0.03,0,0,{"pts":[0,0.42,0,0,-0.45,0,0.18,-0.66,0]}]]}"#
+        guard let umbBP = try? VertexModelerClient.parseBlueprintJSON(tiltedUmbrellaJSON) else {
+            assertTrue(false, "should parse expressive 14-element tuple JSON with poseRot & atmosphere")
+            return
+        }
+        assertTrue(umbBP.poseRot == [8, 0, -24] && umbBP.atmosphere == "rain", "decoded poseRot & atmosphere")
+        assertTrue(umbBP.primitives.count == 3, "decoded 3 umbrella primitives")
+        assertTrue(umbBP.primitives[0].kind == "lathe" && umbBP.primitives[0].shell == 0.03 && umbBP.primitives[0].points?.count == 6, "lathe + shell + pts decoded")
+        assertTrue(umbBP.primitives[1].kind == "tube" && umbBP.primitives[1].repeatRadial == 8 && umbBP.primitives[1].points?.count == 9, "tube + repeatRadial decoded")
+        guard let umbModel = ProceduralSDFModeler.buildModel(from: umbBP) else {
+            assertTrue(false, "tilted umbrella model failed to build")
+            return
+        }
+        assertTrue(umbModel.atmosphere == .rain && umbModel.vertices.count >= 400, "umbrella meshes with rain atmosphere: \(umbModel.vertices.count) verts")
+        for v in umbModel.vertices {
+            assertTrue(v.position.x.isFinite && v.normal.w >= 0.22 && v.normal.w <= 1.0, "umbrella vertex finite & valid AO")
+        }
+
+        let gableHouseJSON = #"{"m":"古書店","v":"軒先","e":"bookstore","c":"yellow","s":false,"r":"","p":[["bx","u",0.03,0,-0.25,0,0,0,0,0.55,0.42,0.45,0],["pr","su",0.03,0,0.40,0,0,0,0,0.68,0.34,0.52,0],["bx","sub",0.02,0,-0.20,0.45,0,0,0,0.08,0.12,0.06,0,{"rl":[3,0.28,0,0]}],["lv","u",0.03,0,-0.72,0,0,0,0,0.52,0.50,0,0,{"pts":[0.18,-0.5,0.48,-0.15,0.52,0.0,0.46,0.2,0.18,0.5],"sh":0.04}]]}"#
+        guard let houseBP = try? VertexModelerClient.parseBlueprintJSON(gableHouseJSON) else {
+            assertTrue(false, "should parse prism + repeatLinear + lathe JSON")
+            return
+        }
+        assertTrue(houseBP.primitives[1].kind == "prism", "prism decoded")
+        assertTrue(houseBP.primitives[2].repeatLinear?.count == 4, "repeatLinear decoded")
+        assertTrue(houseBP.primitives[3].points?.count == 10 && houseBP.primitives[3].shell == 0.04, "lathe 10-float pts & shell decoded")
+        assertTrue(ProceduralSDFModeler.buildModel(from: houseBP) != nil, "gable house + repeatLinear + hollow lathe meshes cleanly")
 
         print("Mascot Swift unit tests passed!")
     }

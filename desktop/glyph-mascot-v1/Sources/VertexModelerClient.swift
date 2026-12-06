@@ -602,14 +602,18 @@ final class VertexModelerClient {
         return """
         3D SDF sculptor for a desktop glyph creature. \(targetDirective)
         \(variantDirective)
-        Design 5 to 10 bold, instantly recognizable primitives centered near [0,0,0] inside [-1.0,1.0]^3.
-        Silhouette rules: prioritize unmistakable physical anatomy (ears, tail, curved handle, wheels, handlebars, lantern room + domed cap) over floating effects; never model light beams/steam/wind as thick side arms.
-        Compact primitive tuple format (13 elements each):
-        [kind, op, smoothness, x, y, z, rx, ry, rz, s0, s1, s2, mirrorX]
-        - kind: "sp"(sphere:[r,0,0]), "el"(ellipsoid:[rx,ry,rz]), "bx"(box:[hx,hy,hz]), "ca"(capsule:[r,hh,0]), "cy"(cylinder:[r,hh,0]), "to"(torus:[maj,min,0] in XZ), "co"(cone:[botR,hh,topR])
-        - op: "u"(union), "su"(smoothUnion), "sub"(subtract), "ss"(smoothSubtract); smoothness: 0.02..0.16; mirrorX: 1 for L/R symmetry (positive x) else 0.
+        Design 8 to 16 bold, expressive primitives centered near [0,0,0] inside [-1.0,1.0]^3.
+        Silhouette & pose rules:
+        - Sculpt the object cleanly upright in local coords, then use top-level `"pr":[degX,degY,degZ]` to give dynamic natural tilt/pose instead of stiff vertical 0° (e.g. tilted umbrella `[8,0,-24]`, diving meteor `[12,-15,-38]`, leaning pen/guitar `[0,0,-16]`, upright building `[0,0,0]`).
+        - Use top-level `"at"` for living glyph atmosphere around the object when fitting: `"rain"` (umbrellas/rainy scenes), `"snow"` (winter), `"meteor"` (meteors/comets/fire), `"petals"` (blossoms/wind), `"steam"` (coffee/ramen/onsen), else `"none"`.
+        - Prioritize unmistakable physical anatomy (curved J-handles, spoked wheels, pitched gable roofs, gallery/lantern-room/domed lighthouses, graceful S-tails); never model steam/light beams as stiff side arms.
+        Compact primitive tuple (13 or 14 elements):
+        [kind, op, smoothness, x, y, z, rx, ry, rz, s0, s1, s2, mirrorX] or with optional 14th modifier dict {"pts":[...],"rr":N,"rl":[N,dx,dy,dz],"sh":t}
+        - kind: "sp"(sphere:[r,0,0]), "el"(ellipsoid:[rx,ry,rz]), "bx"(box:[hx,hy,hz]), "ca"(capsule:[r,hh,0]), "cy"(cylinder:[r,hh,0]), "to"(torus:[maj,min,0] in XZ), "co"(cone:[botR,hh,topR]), "pr"(triangular gable prism:[hx,hy,hz]), "lv"(360 lathe:[maxR,hh,0] + pts:[r0,y0,r1,y1,...]), "tb"(tapered 3D Bezier tube:[rStart,rEnd,0] + pts:[x0,y0,z0,x1,y1,z1,x2,y2,z2])
+        - op: "u"(union), "su"(smoothUnion), "sub"(subtract), "ss"(smoothSubtract); mirrorX: 1 for L/R symmetry (pos x>=0) else 0.
+        - modifiers: "rr":2..24 radial repeat around local Y (ribs/spokes/petals), "rl":[N,dx,dy,dz] linear repeat (books/keys/windows), "sh":0.02..0.12 hollow shell.
         Output ONLY compact single-line JSON (no whitespace/markdown):
-        {"m":"基本名詞2-6字","v":"状態2-8字","e":"snake_case","c":"cyan|yellow|pink|red|green|blue|purple|white","s":false,"r":"","p":[["cy","su",0.05,0,0,0,0,0,0,0.4,0.6,0,0]]}
+        {"m":"基本名詞2-6字","v":"状態2-8字","e":"snake_case","c":"cyan|yellow|pink|red|green|blue|purple|white","s":false,"r":"","pr":[8,0,-24],"at":"rain","p":[["lv","u",0.04,0,0.2,0,0,0,0,0.8,0.4,0,0,{"pts":[0.01,0.42,0.52,0.34,0.80,0.05],"sh":0.03}],["tb","su",0.03,0,0,0,0,0,0,0.025,0.03,0,0,{"pts":[0,0.42,0,0,-0.45,0,0.18,-0.65,0]}]]}
         Input: \(text)
         """
     }
@@ -934,7 +938,10 @@ final class VertexModelerClient {
             "ca": "capsule", "capsule": "capsule",
             "cy": "cylinder", "cylinder": "cylinder",
             "to": "torus", "torus": "torus",
-            "co": "cone", "cone": "cone"
+            "co": "cone", "cone": "cone",
+            "pr": "prism", "prism": "prism",
+            "lv": "lathe", "lathe": "lathe",
+            "tb": "tube", "tube": "tube"
         ]
         let opMap: [String: String] = [
             "u": "union", "union": "union",
@@ -951,12 +958,24 @@ final class VertexModelerClient {
             return def
         }
 
+        func floatArray(_ rawVal: Any?) -> [Float]? {
+            guard let anyArr = rawVal as? [Any], !anyArr.isEmpty else { return nil }
+            return anyArr.compactMap { elem -> Float? in
+                if let n = elem as? NSNumber { return n.floatValue }
+                if let d = elem as? Double { return Float(d) }
+                if let i = elem as? Int { return Float(i) }
+                return nil
+            }
+        }
+
         let motif = (dict["m"] as? String) ?? (dict["motif"] as? String) ?? ""
         let variant = (dict["v"] as? String) ?? (dict["variant"] as? String)
         let english = (dict["e"] as? String) ?? (dict["englishName"] as? String) ?? "sculpture"
         let ink = (dict["c"] as? String) ?? (dict["accentInk"] as? String) ?? "cyan"
         let skip = (dict["s"] as? Bool) ?? (dict["skip"] as? Bool) ?? false
         let skipReason = (dict["r"] as? String) ?? (dict["skipReason"] as? String)
+        let poseRot = floatArray(dict["pr"] ?? dict["poseRot"])
+        let atmosphere = (dict["at"] as? String) ?? (dict["atmosphere"] as? String)
 
         let rawTuples = (dict["p"] as? [[Any]]) ?? []
         var primitives: [SDFPrimitive] = []
@@ -976,10 +995,26 @@ final class VertexModelerClient {
             let size: [Float]
             switch kind {
             case "sphere": size = [s0]
-            case "capsule", "cylinder", "torus": size = [s0, s1]
+            case "capsule", "cylinder", "torus", "lathe", "tube": size = [s0, s1]
             default: size = [s0, s1, s2]
             }
             let mirrorX = num(arr, 12, 0) != 0
+
+            var points: [Float]? = nil
+            var repeatRadial: Int? = nil
+            var repeatLinear: [Float]? = nil
+            var shell: Float? = nil
+            if arr.count >= 14, let mods = arr[13] as? [String: Any] {
+                points = floatArray(mods["pts"] ?? mods["points"])
+                if let rrNum = (mods["rr"] ?? mods["repeatRadial"]) as? NSNumber {
+                    repeatRadial = rrNum.intValue
+                }
+                repeatLinear = floatArray(mods["rl"] ?? mods["repeatLinear"])
+                if let shNum = (mods["sh"] ?? mods["shell"]) as? NSNumber {
+                    shell = shNum.floatValue
+                }
+            }
+
             primitives.append(SDFPrimitive(
                 kind: kind,
                 op: op,
@@ -987,7 +1022,11 @@ final class VertexModelerClient {
                 pos: pos,
                 rot: rot,
                 size: size,
-                mirrorX: mirrorX
+                mirrorX: mirrorX,
+                points: points,
+                repeatRadial: repeatRadial,
+                repeatLinear: repeatLinear,
+                shell: shell
             ))
         }
 
@@ -998,7 +1037,9 @@ final class VertexModelerClient {
             accentInk: ink,
             primitives: primitives,
             skip: skip,
-            skipReason: skipReason
+            skipReason: skipReason,
+            poseRot: poseRot,
+            atmosphere: atmosphere
         )
     }
 }

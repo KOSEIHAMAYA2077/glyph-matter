@@ -1,6 +1,26 @@
 import Foundation
 import simd
 
+enum MascotAtmosphere: UInt32, Codable, CaseIterable {
+    case none = 0
+    case rain = 1
+    case snow = 2
+    case meteor = 3
+    case petals = 4
+    case steam = 5
+
+    static func parse(_ raw: String?) -> MascotAtmosphere {
+        switch (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "rain", "drizzle", "storm": return .rain
+        case "snow", "blizzard": return .snow
+        case "meteor", "embers", "fire", "comet", "sparks": return .meteor
+        case "petals", "leaves", "blossom", "sakura": return .petals
+        case "steam", "smoke", "bubbles": return .steam
+        default: return .none
+        }
+    }
+}
+
 struct SDFPrimitive: Codable, Equatable {
     var kind: String
     var op: String?
@@ -9,6 +29,10 @@ struct SDFPrimitive: Codable, Equatable {
     var rot: [Float]?
     var size: [Float]
     var mirrorX: Bool?
+    var points: [Float]? = nil
+    var repeatRadial: Int? = nil
+    var repeatLinear: [Float]? = nil
+    var shell: Float? = nil
 }
 
 struct SDFBlueprint: Codable, Equatable {
@@ -19,6 +43,8 @@ struct SDFBlueprint: Codable, Equatable {
     var primitives: [SDFPrimitive]
     var skip: Bool?
     var skipReason: String? = nil
+    var poseRot: [Float]? = nil
+    var atmosphere: String? = nil
 
     var displayTitle: String {
         let v = (variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -43,6 +69,7 @@ struct SculptedMeshModel {
     let englishName: String
     let variant: String?
     let accentInk: MetalInk
+    let atmosphere: MascotAtmosphere
     let vertices: [MascotMeshVertex]
     let samples: [MascotSurfaceSample]
 
@@ -53,7 +80,7 @@ struct SculptedMeshModel {
 }
 
 enum ProceduralSDFModeler {
-    static let gridResolution = 40
+    static let gridResolution = 64
     static let gridBound: Float = 1.55
     static let targetMaxRadius: Float = 1.32
     static let sampleTargetCount = 1400
@@ -61,7 +88,7 @@ enum ProceduralSDFModeler {
     // MARK: - Compiled SDF Primitives
 
     private enum CompiledPrimitiveKind: UInt8 {
-        case sphere, ellipsoid, box, capsule, cylinder, torus, cone
+        case sphere, ellipsoid, box, capsule, cylinder, torus, cone, prism, lathe, tube
     }
 
     private enum CompiledCSGOp: UInt8 {
@@ -78,6 +105,38 @@ enum ProceduralSDFModeler {
         let size: SIMD3<Float>
         let coneTopR: Float
         let mirrorX: Bool
+        let lathePts: [SIMD2<Float>]
+        let tubeSegs: [(SIMD3<Float>, Float, SIMD3<Float>, Float)]
+        let repeatRadial: Int
+        let repeatLinearCount: Int
+        let repeatLinearStep: SIMD3<Float>
+        let repeatLinearUnit: SIMD3<Float>
+        let repeatLinearStepLen: Float
+        let shell: Float
+    }
+
+    private static func makeForwardRotation(_ deg: [Float]?) -> (simd_float3x3, Bool) {
+        guard let deg, !deg.isEmpty else { return (matrix_identity_float3x3, false) }
+        let rx = (deg.count > 0 ? deg[0] : 0) * .pi / 180
+        let ry = (deg.count > 1 ? deg[1] : 0) * .pi / 180
+        let rz = (deg.count > 2 ? deg[2] : 0) * .pi / 180
+        guard abs(rx) > 0.001 || abs(ry) > 0.001 || abs(rz) > 0.001 else {
+            return (matrix_identity_float3x3, false)
+        }
+        var mat = matrix_identity_float3x3
+        if rx != 0 {
+            let c = cos(rx), s = sin(rx)
+            mat = simd_float3x3(columns: ([1, 0, 0], [0, c, s], [0, -s, c])) * mat
+        }
+        if ry != 0 {
+            let c = cos(ry), s = sin(ry)
+            mat = simd_float3x3(columns: ([c, 0, -s], [0, 1, 0], [s, 0, c])) * mat
+        }
+        if rz != 0 {
+            let c = cos(rz), s = sin(rz)
+            mat = simd_float3x3(columns: ([c, s, 0], [-s, c, 0], [0, 0, 1])) * mat
+        }
+        return (mat, true)
     }
 
     private static func compile(_ blueprint: SDFBlueprint) -> [CompiledPrimitive] {
@@ -90,6 +149,9 @@ enum ProceduralSDFModeler {
             case "cylinder", "cy": kind = .cylinder
             case "torus", "to": kind = .torus
             case "cone", "co": kind = .cone
+            case "prism", "pr": kind = .prism
+            case "lathe", "lv": kind = .lathe
+            case "tube", "tb": kind = .tube
             default: kind = .sphere
             }
 
@@ -133,10 +195,83 @@ enum ProceduralSDFModeler {
                 }
             }
 
-            let s0 = max(0.02, abs(safeFloat(prim.size, 0, default: 0.3)))
-            let s1 = max(0.02, abs(safeFloat(prim.size, 1, default: s0)))
-            let s2 = max(0.02, abs(safeFloat(prim.size, 2, default: s1)))
+            let s0 = max(0.015, abs(safeFloat(prim.size, 0, default: 0.3)))
+            let s1 = max(0.015, abs(safeFloat(prim.size, 1, default: s0)))
+            let s2 = max(0.015, abs(safeFloat(prim.size, 2, default: s1)))
             let coneTopR = prim.size.count >= 3 ? max(0.015, abs(prim.size[2])) : 0.02
+
+            var lathePts: [SIMD2<Float>] = []
+            if kind == .lathe {
+                if let pts = prim.points, pts.count >= 4 {
+                    let count = min(12, pts.count / 2)
+                    lathePts.reserveCapacity(count)
+                    for i in 0..<count {
+                        let rr = max(0.0, pts[i * 2].isFinite ? pts[i * 2] : s0)
+                        let yy = pts[i * 2 + 1].isFinite ? pts[i * 2 + 1] : 0
+                        lathePts.append(SIMD2<Float>(rr, yy))
+                    }
+                }
+                if lathePts.count < 2 {
+                    lathePts = [SIMD2<Float>(s0, -s1), SIMD2<Float>(s0, s1)]
+                }
+            }
+
+            var tubeSegs: [(SIMD3<Float>, Float, SIMD3<Float>, Float)] = []
+            if kind == .tube {
+                let rStart = s0
+                let rEnd = prim.size.count >= 2 ? max(0.012, abs(safeFloat(prim.size, 1, default: rStart))) : rStart
+                let p0: SIMD3<Float>
+                let p1: SIMD3<Float>
+                let p2: SIMD3<Float>
+                if let pts = prim.points, pts.count >= 9 {
+                    p0 = SIMD3<Float>(pts[0], pts[1], pts[2])
+                    p1 = SIMD3<Float>(pts[3], pts[4], pts[5])
+                    p2 = SIMD3<Float>(pts[6], pts[7], pts[8])
+                } else if let pts = prim.points, pts.count >= 6 {
+                    p0 = SIMD3<Float>(pts[0], pts[1], pts[2])
+                    p2 = SIMD3<Float>(pts[3], pts[4], pts[5])
+                    p1 = (p0 + p2) * 0.5
+                } else {
+                    p0 = SIMD3<Float>(0, -s1, 0)
+                    p1 = SIMD3<Float>(0, 0, 0)
+                    p2 = SIMD3<Float>(0, s1, 0)
+                }
+                let segCount = 8
+                tubeSegs.reserveCapacity(segCount)
+                @inline(__always)
+                func bez(_ t: Float) -> SIMD3<Float> {
+                    let u = 1.0 - t
+                    return p0 * (u * u) + p1 * (2.0 * u * t) + p2 * (t * t)
+                }
+                var prevP = p0
+                var prevR = rStart
+                for i in 1...segCount {
+                    let t = Float(i) / Float(segCount)
+                    let curP = bez(t)
+                    let curR = rStart + (rEnd - rStart) * t
+                    tubeSegs.append((prevP, prevR, curP, curR))
+                    prevP = curP
+                    prevR = curR
+                }
+            }
+
+            let repRadial = (prim.repeatRadial ?? 0) >= 2 ? min(24, max(2, prim.repeatRadial!)) : 0
+            var repLinCount = 0
+            var repLinStep = SIMD3<Float>.zero
+            var repLinUnit = SIMD3<Float>.zero
+            var repLinLen: Float = 0
+            if let rl = prim.repeatLinear, rl.count >= 4 {
+                let c = Int(rl[0].rounded())
+                let st = SIMD3<Float>(rl[1], rl[2], rl[3])
+                let len = simd_length(st)
+                if c >= 2 && len > 1e-4 {
+                    repLinCount = min(16, c)
+                    repLinStep = st
+                    repLinLen = len
+                    repLinUnit = st / len
+                }
+            }
+            let shellVal = (prim.shell ?? 0) > 0.002 ? max(0.004, min(0.25, prim.shell!)) : 0
 
             return CompiledPrimitive(
                 kind: kind,
@@ -147,7 +282,15 @@ enum ProceduralSDFModeler {
                 hasRot: hasRot,
                 size: SIMD3<Float>(s0, s1, s2),
                 coneTopR: coneTopR,
-                mirrorX: prim.mirrorX == true
+                mirrorX: prim.mirrorX == true,
+                lathePts: lathePts,
+                tubeSegs: tubeSegs,
+                repeatRadial: repRadial,
+                repeatLinearCount: repLinCount,
+                repeatLinearStep: repLinStep,
+                repeatLinearUnit: repLinUnit,
+                repeatLinearStepLen: repLinLen,
+                shell: shellVal
             )
         }
     }
@@ -169,43 +312,62 @@ enum ProceduralSDFModeler {
         if prim.hasRot {
             p = prim.invRot * p
         }
+        if prim.repeatRadial >= 2 {
+            let sector = (2.0 * .pi) / Float(prim.repeatRadial)
+            let ang = atan2(p.z, p.x)
+            let a = ang - (ang / sector).rounded() * sector
+            let r = hypot(p.x, p.z)
+            p.x = r * cos(a)
+            p.z = r * sin(a)
+        }
+        if prim.repeatLinearCount >= 2 {
+            let proj = simd_dot(p, prim.repeatLinearUnit) / prim.repeatLinearStepLen
+            let half = Float(prim.repeatLinearCount - 1) * 0.5
+            let idx = (proj + half).rounded() - half
+            let clampedIdx = max(-half, min(half, idx))
+            p -= prim.repeatLinearStep * clampedIdx
+        }
 
         let s0 = prim.size.x
         let s1 = prim.size.y
         let s2 = prim.size.z
 
+        var dist: Float
         switch prim.kind {
         case .sphere:
-            return simd_length(p) - s0
+            dist = simd_length(p) - s0
 
         case .ellipsoid:
             let r = prim.size
             let k0 = simd_length(p / r)
             let k1 = simd_length(p / (r * r))
-            if k1 < 1e-5 { return -min(s0, min(s1, s2)) }
-            return k0 * (k0 - 1.0) / k1
+            if k1 < 1e-5 {
+                dist = -min(s0, min(s1, s2))
+            } else {
+                dist = k0 * (k0 - 1.0) / k1
+            }
 
         case .box:
             let bevel: Float = min(min(s0, s1), s2) * 0.14
             let b = SIMD3<Float>(max(0.01, s0 - bevel), max(0.01, s1 - bevel), max(0.01, s2 - bevel))
             let q = simd_abs(p) - b
-            return simd_length(simd_max(q, .zero)) + min(max(q.x, max(q.y, q.z)), 0) - bevel
+            dist = simd_length(simd_max(q, .zero)) + min(max(q.x, max(q.y, q.z)), 0) - bevel
 
         case .capsule:
             let halfH = s1
             let pyClamped = p.y - min(halfH, max(-halfH, p.y))
-            return simd_length(SIMD3<Float>(p.x, pyClamped, p.z)) - s0
+            dist = simd_length(SIMD3<Float>(p.x, pyClamped, p.z)) - s0
 
         case .cylinder:
             let dx = hypot(p.x, p.z) - s0
             let dy = abs(p.y) - s1
             let outside = hypot(max(dx, 0), max(dy, 0))
             let inside = min(max(dx, dy), 0)
-            return outside + inside
+            dist = outside + inside
 
         case .torus:
             let q = SIMD2<Float>(hypot(p.x, p.z) - s0, p.y)
-            return simd_length(q) - s1
+            dist = simd_length(q) - s1
 
         case .cone:
             let h = s1
@@ -219,8 +381,73 @@ enum ProceduralSDFModeler {
             let t = min(1.0, max(0.0, simd_dot(k1 - q, k2) / denom))
             let cb = q - k1 + k2 * t
             let s: Float = (cb.x < 0 && ca.y < 0) ? -1.0 : 1.0
-            return s * sqrt(min(simd_dot(ca, ca), simd_dot(cb, cb)))
+            dist = s * sqrt(min(simd_dot(ca, ca), simd_dot(cb, cb)))
+
+        case .prism:
+            let q = SIMD2<Float>(s0, 2.0 * s1)
+            let pt = SIMD2<Float>(abs(p.x), s1 - p.y)
+            let k = min(simd_dot(pt, q) / max(1e-6, simd_dot(q, q)), 1.0)
+            let a = pt - q * max(k, 0.0)
+            let b = pt - q * SIMD2<Float>(min(pt.x / max(1e-6, q.x), 1.0), 1.0)
+            let inside2D = (pt.y <= q.y) && (pt.x * q.y <= pt.y * q.x)
+            let d2d = (inside2D ? -1.0 : 1.0) * sqrt(min(simd_dot(a, a), simd_dot(b, b)))
+            let w = SIMD2<Float>(d2d, abs(p.z) - s2)
+            dist = hypot(max(w.x, 0), max(w.y, 0)) + min(max(w.x, w.y), 0)
+
+        case .lathe:
+            let pts = prim.lathePts
+            let q = SIMD2<Float>(hypot(p.x, p.z), p.y)
+            var minDistSq: Float = 1e9
+            var crossings = 0
+
+            @inline(__always)
+            func segDistSq(_ a: SIMD2<Float>, _ b: SIMD2<Float>) {
+                let pa = q - a
+                let ba = b - a
+                let denom = simd_dot(ba, ba)
+                let h = denom > 1e-8 ? min(1.0, max(0.0, simd_dot(pa, ba) / denom)) : 0.0
+                let diff = pa - ba * h
+                minDistSq = min(minDistSq, simd_dot(diff, diff))
+            }
+
+            if pts[0].x > 1e-4 {
+                segDistSq(SIMD2<Float>(0, pts[0].y), pts[0])
+            }
+            for i in 0..<(pts.count - 1) {
+                let a = pts[i]
+                let b = pts[i + 1]
+                segDistSq(a, b)
+                if (a.y > q.y) != (b.y > q.y) {
+                    let rx = a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y)
+                    if rx > q.x {
+                        crossings += 1
+                    }
+                }
+            }
+            let last = pts[pts.count - 1]
+            if last.x > 1e-4 {
+                segDistSq(last, SIMD2<Float>(0, last.y))
+            }
+            let sign: Float = (crossings & 1) == 1 ? -1.0 : 1.0
+            dist = sign * sqrt(max(0.0, minDistSq))
+
+        case .tube:
+            var minD: Float = 1e4
+            for (a, ra, b, rb) in prim.tubeSegs {
+                let pa = p - a
+                let ba = b - a
+                let denom = simd_dot(ba, ba)
+                let h = denom > 1e-8 ? min(1.0, max(0.0, simd_dot(pa, ba) / denom)) : 0.0
+                let d = simd_length(pa - ba * h) - (ra + (rb - ra) * h)
+                minD = min(minD, d)
+            }
+            dist = minD
         }
+
+        if prim.shell > 0.002 {
+            dist = abs(dist) - prim.shell
+        }
+        return dist
     }
 
     @inline(__always)
@@ -316,18 +543,62 @@ enum ProceduralSDFModeler {
             (z * n + y) * n + x
         }
 
-        var sdfValues = [Float](repeating: 0, count: strideGrid * strideGrid * strideGrid)
+        // Coarse-to-fine 8x8x8 block pruning for 64^3 Surface Nets
+        let blockRes = 8 // gridResolution (64) / 8 = 8 cells per block
+        let blockCountPerAxis = n / blockRes // 8
+        let blockSize = Float(blockRes) * step
+        let blockThreshold = blockSize * 0.8660254 + step * 2.5
+        var blockActive = [Bool](repeating: false, count: blockCountPerAxis * blockCountPerAxis * blockCountPerAxis)
+        let blockCount = blockActive.count
+        blockActive.withUnsafeMutableBufferPointer { bBuf in
+            guard let bBase = bBuf.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: blockCount) { bIdx in
+                let bx = bIdx % blockCountPerAxis
+                let by = (bIdx / blockCountPerAxis) % blockCountPerAxis
+                let bz = bIdx / (blockCountPerAxis * blockCountPerAxis)
+                let center = origin + SIMD3<Float>(
+                    (Float(bx) + 0.5) * blockSize,
+                    (Float(by) + 0.5) * blockSize,
+                    (Float(bz) + 0.5) * blockSize
+                )
+                let d = evaluateCompiled(compiled, at: center)
+                bBase[bIdx] = abs(d) <= blockThreshold
+            }
+        }
+
+        var sdfValues = [Float](repeating: 10.0, count: strideGrid * strideGrid * strideGrid)
         sdfValues.withUnsafeMutableBufferPointer { buf in
-            guard let baseAddr = buf.baseAddress else { return }
-            DispatchQueue.concurrentPerform(iterations: strideGrid) { z in
-                let fz = origin.z + Float(z) * step
-                let zOffset = z * strideGrid * strideGrid
-                for y in 0...n {
-                    let fy = origin.y + Float(y) * step
-                    let rowOffset = zOffset + y * strideGrid
-                    for x in 0...n {
-                        let fx = origin.x + Float(x) * step
-                        baseAddr[rowOffset + x] = evaluateCompiled(compiled, at: SIMD3<Float>(fx, fy, fz))
+            blockActive.withUnsafeBufferPointer { bBuf in
+                guard let baseAddr = buf.baseAddress, let bBase = bBuf.baseAddress else { return }
+                DispatchQueue.concurrentPerform(iterations: strideGrid) { z in
+                    let fz = origin.z + Float(z) * step
+                    let zOffset = z * strideGrid * strideGrid
+                    let bz0 = max(0, (z - 1) / blockRes)
+                    let bz1 = min(blockCountPerAxis - 1, z / blockRes)
+                    for y in 0...n {
+                        let fy = origin.y + Float(y) * step
+                        let rowOffset = zOffset + y * strideGrid
+                        let by0 = max(0, (y - 1) / blockRes)
+                        let by1 = min(blockCountPerAxis - 1, y / blockRes)
+                        for x in 0...n {
+                            let bx0 = max(0, (x - 1) / blockRes)
+                            let bx1 = min(blockCountPerAxis - 1, x / blockRes)
+                            var anyActive = false
+                            for bz in bz0...bz1 where !anyActive {
+                                for by in by0...by1 where !anyActive {
+                                    let rowB = (bz * blockCountPerAxis + by) * blockCountPerAxis
+                                    for bx in bx0...bx1 {
+                                        if bBase[rowB + bx] {
+                                            anyActive = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            guard anyActive else { continue }
+                            let fx = origin.x + Float(x) * step
+                            baseAddr[rowOffset + x] = evaluateCompiled(compiled, at: SIMD3<Float>(fx, fy, fz))
+                        }
                     }
                 }
             }
@@ -389,14 +660,22 @@ enum ProceduralSDFModeler {
         var meshAO = [Float](repeating: 1.0, count: meshPositions.count)
         let vertCount = meshPositions.count
         if vertCount > 0 {
-            meshPositions.withUnsafeBufferPointer { posBuf in
+            meshPositions.withUnsafeMutableBufferPointer { posBuf in
                 meshNormals.withUnsafeMutableBufferPointer { nrmBuf in
                     meshAO.withUnsafeMutableBufferPointer { aoBuf in
                         guard let pBase = posBuf.baseAddress,
                               let nBase = nrmBuf.baseAddress,
                               let aBase = aoBuf.baseAddress else { return }
+                        let maxSnap = step * 0.65
                         DispatchQueue.concurrentPerform(iterations: vertCount) { idx in
-                            let pos = pBase[idx]
+                            var pos = pBase[idx]
+                            for _ in 0..<2 {
+                                let d = evaluateCompiled(compiled, at: pos)
+                                if abs(d) <= 1e-4 { break }
+                                let g = gradientNormalCompiled(compiled, at: pos, eps: 0.008)
+                                pos -= g * max(-maxSnap, min(maxSnap, d))
+                            }
+                            pBase[idx] = pos
                             let norm = gradientNormalCompiled(compiled, at: pos)
                             nBase[idx] = norm
                             aBase[idx] = computeSDFOcclusionCompiled(compiled, at: pos, normal: norm)
@@ -503,6 +782,14 @@ enum ProceduralSDFModeler {
         let normScale = targetMaxRadius / maxRadius
         for i in meshPositions.indices {
             meshPositions[i] *= normScale
+        }
+
+        let (poseMat, hasPoseRot) = makeForwardRotation(blueprint.poseRot)
+        if hasPoseRot {
+            for i in meshPositions.indices {
+                meshPositions[i] = poseMat * meshPositions[i]
+                meshNormals[i] = simd_normalize(poseMat * meshNormals[i])
+            }
         }
 
         var outVertices: [MascotMeshVertex] = []
@@ -647,11 +934,13 @@ enum ProceduralSDFModeler {
         accepted.removeAll(keepingCapacity: false)
 
         let ink = parseAccentInk(blueprint.accentInk)
+        let atmo = MascotAtmosphere.parse(blueprint.atmosphere)
         return SculptedMeshModel(
             motif: blueprint.motif,
             englishName: blueprint.englishName,
             variant: blueprint.variant,
             accentInk: ink,
+            atmosphere: atmo,
             vertices: outVertices,
             samples: samples
         )
@@ -679,14 +968,13 @@ enum ProceduralSDFModeler {
             englishName: "coffee_cup",
             accentInk: "cyan",
             primitives: [
-                SDFPrimitive(kind: "cylinder", op: "union", smoothness: 0.05, pos: [0, -0.05, 0], rot: nil, size: [0.56, 0.54], mirrorX: false),
-                SDFPrimitive(kind: "cylinder", op: "smoothSubtract", smoothness: 0.04, pos: [0, 0.14, 0], rot: nil, size: [0.44, 0.48], mirrorX: false),
-                SDFPrimitive(kind: "torus", op: "smoothUnion", smoothness: 0.07, pos: [0.64, -0.02, 0], rot: [90, 0, 0], size: [0.27, 0.085], mirrorX: false),
-                SDFPrimitive(kind: "cylinder", op: "smoothUnion", smoothness: 0.06, pos: [0, -0.62, 0], rot: nil, size: [0.88, 0.07], mirrorX: false),
-                SDFPrimitive(kind: "sphere", op: "union", smoothness: 0.08, pos: [-0.14, 0.78, 0], rot: nil, size: [0.10], mirrorX: false),
-                SDFPrimitive(kind: "sphere", op: "union", smoothness: 0.08, pos: [0.12, 1.02, 0.05], rot: nil, size: [0.12], mirrorX: false),
+                SDFPrimitive(kind: "lathe", op: "union", smoothness: 0.04, pos: [0, 0.0, 0], rot: nil, size: [0.56, 0.52], mirrorX: false, points: [0.34, -0.50, 0.44, -0.32, 0.54, 0.14, 0.56, 0.46, 0.47, 0.46, 0.44, 0.12, 0.32, -0.34]),
+                SDFPrimitive(kind: "tube", op: "smoothUnion", smoothness: 0.06, pos: [0, 0.0, 0], rot: nil, size: [0.065, 0.062], mirrorX: false, points: [0.46, 0.25, 0.0, 0.96, 0.20, 0.0, 0.42, -0.26, 0.0]),
+                SDFPrimitive(kind: "lathe", op: "smoothUnion", smoothness: 0.05, pos: [0, 0.0, 0], rot: nil, size: [0.88, 0.08], mirrorX: false, points: [0.42, -0.60, 0.86, -0.49, 0.88, -0.45, 0.40, -0.53]),
             ],
-            skip: false
+            skip: false,
+            poseRot: [0, 0, -5],
+            atmosphere: "steam"
         ),
         SDFBlueprint(
             motif: "猫",
@@ -697,7 +985,7 @@ enum ProceduralSDFModeler {
                 SDFPrimitive(kind: "sphere", op: "smoothUnion", smoothness: 0.12, pos: [0, 0.42, 0.10], rot: nil, size: [0.38], mirrorX: false),
                 SDFPrimitive(kind: "cone", op: "smoothUnion", smoothness: 0.06, pos: [0.24, 0.84, 0.08], rot: [0, 0, -16], size: [0.16, 0.24, 0.02], mirrorX: true),
                 SDFPrimitive(kind: "capsule", op: "smoothUnion", smoothness: 0.08, pos: [0.18, -0.78, 0.30], rot: [75, 0, 0], size: [0.10, 0.14], mirrorX: true),
-                SDFPrimitive(kind: "capsule", op: "smoothUnion", smoothness: 0.08, pos: [0.36, -0.35, -0.44], rot: [32, -25, 22], size: [0.08, 0.42], mirrorX: false),
+                SDFPrimitive(kind: "tube", op: "smoothUnion", smoothness: 0.07, pos: [0, 0, 0], rot: nil, size: [0.085, 0.048], mirrorX: false, points: [0.0, -0.64, -0.30, 0.55, -0.58, -0.58, 0.46, 0.05, -0.36]),
             ],
             skip: false
         ),
