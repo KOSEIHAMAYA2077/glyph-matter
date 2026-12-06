@@ -55,6 +55,15 @@
   - `SceneWritingBuffer` に `chapterContext`（同一章内の段落を最大 700 字まで累積・章区切りまたは二重空行でハードリセット）を導入し、クールダウン明けの再送時にも冒頭の主題（「漁船」など）を失わないように改善。
   - プロンプトへ「現在のモチーフが章の主題に適合している間は背景要素で安易に切り替えず `skip` で維持する」ヒステリシス指示を追加。
 
+## 8. MAX_TOKENS 途中切断対策 & 監視パスの統一・明示 (現在)
+- 第七章「丘の自転車」のテストで判明した `maxOutputTokens: 2048` での思考＋出力合計上限到達（`finishReason: MAX_TOKENS` による JSON 途中切断）と、起動元バンドル (`dist/` vs `~/Applications`) による既定監視先の違いに対応。
+- **JSON 途中切断の解消とトークン診断 (`VertexModelerClient.swift`)**:
+  - `maxOutputTokens` を `2048` から `8192` へ引き上げ、プロンプトで空白なし・1行コンパクト JSON 出力を指示してプリミティブ数の多い造形（自転車等）でも切れないように改善。
+  - `extractResponseMeta` で `finishReason` / `thoughtsTokenCount` / `candidatesTokenCount` を抽出し、`MAX_TOKENS` 発生時は `ai_error` ログと専用エラーで原因を即座に判別可能に。
+- **監視先パスの統一とメニュー表示 (`main.swift`)**:
+  - `defaultWatchFileURL()` を起動場所によらず一貫して `~/Library/Application Support/org.glyphmatter.mascot.v1/scratchpad.md` へ統一（`--watch-file` 引数とメニュー「監視する執筆ファイルを選ぶ…」による明示指定は引き続き優先）。
+  - メニュー上部に現在の監視先パス（`監視先: ...`）を表示し、どこを見張っているか一目で確認可能に。
+
 ---
 
 ## 今後の予定（次期マイルストーン）

@@ -21,6 +21,7 @@ enum VertexModelerError: Error, LocalizedError {
     case invalidResponse
     case httpError(Int, String)
     case emptyBlueprint
+    case truncatedMaxTokens(thoughtTokens: Int?, outputTokens: Int?)
 
     var errorDescription: String? {
         switch self {
@@ -28,6 +29,8 @@ enum VertexModelerError: Error, LocalizedError {
         case .invalidResponse: return "Vertex AI 応答の解析に失敗しました"
         case .httpError(let code, let detail): return "Vertex AI HTTP \(code): \(detail)"
         case .emptyBlueprint: return "3D設計図が空でした"
+        case .truncatedMaxTokens(let thought, let out):
+            return "Vertex AI 応答が上限(MAX_TOKENS)で途中切断されました (thought=\(thought ?? -1), out=\(out ?? -1))"
         }
     }
 }
@@ -457,7 +460,7 @@ final class VertexModelerClient {
         - size: float array as specified above
         - mirrorX: true for symmetric left/right ears, legs, wings, eyes, wheels, handles (use positive X when mirrorX=true)
 
-        Output ONLY valid JSON matching:
+        Output ONLY valid, compact single-line JSON (no pretty-printing indentation or markdown) matching:
         {
           "motif": "日本語の基本名詞カテゴリ（2〜6文字。修飾語はvariantへ。例: 猫, コーヒー, 東京タワー, タイプライター）",
           "variant": "姿勢・状態・文脈（2〜8文字、例: 丸まる, ジャンプ, ホット, アイス, 夜, レトロ）",
@@ -474,7 +477,7 @@ final class VertexModelerClient {
 
         var genConfig: [String: Any] = [
             "temperature": forceNewVariant ? 0.55 : 0.42,
-            "maxOutputTokens": 2048,
+            "maxOutputTokens": 8192,
             "responseMimeType": "application/json",
         ]
         if model.hasPrefix("gemini-4") {
@@ -535,6 +538,18 @@ final class VertexModelerClient {
                 completion(.failure(VertexModelerError.httpError(status, String(msg.prefix(240)))))
                 return
             }
+            let meta = Self.extractResponseMeta(from: data)
+            if meta.finishReason == "MAX_TOKENS" {
+                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                    "error": "MAX_TOKENS",
+                    "finishReason": "MAX_TOKENS",
+                    "thoughtTokens": meta.thoughtTokens ?? -1,
+                    "outputTokens": meta.outputTokens ?? -1,
+                    "latencyMs": latencyMs
+                ])
+                completion(.failure(VertexModelerError.truncatedMaxTokens(thoughtTokens: meta.thoughtTokens, outputTokens: meta.outputTokens)))
+                return
+            }
             do {
                 let rawText = try Self.extractCandidateText(from: data)
                 var bp = try Self.parseBlueprintJSON(rawText)
@@ -543,6 +558,8 @@ final class VertexModelerClient {
                     AmbientDiagnosticLogger.log(event: "ai_skip", fields: [
                         "skipReason": bp.skipReason ?? "",
                         "currentMotif": currentMotif ?? "",
+                        "thoughtTokens": meta.thoughtTokens ?? -1,
+                        "outputTokens": meta.outputTokens ?? -1,
                         "latencyMs": latencyMs
                     ])
                     completion(.success(nil))
@@ -551,6 +568,9 @@ final class VertexModelerClient {
                 guard !bp.primitives.isEmpty else {
                     AmbientDiagnosticLogger.log(event: "ai_error", fields: [
                         "error": "empty_blueprint",
+                        "finishReason": meta.finishReason ?? "",
+                        "thoughtTokens": meta.thoughtTokens ?? -1,
+                        "outputTokens": meta.outputTokens ?? -1,
                         "latencyMs": latencyMs
                     ])
                     completion(.failure(VertexModelerError.emptyBlueprint))
@@ -580,17 +600,33 @@ final class VertexModelerClient {
                     "motif": bp.motif,
                     "variant": loggedVariant,
                     "primitives": bp.primitives.count,
+                    "thoughtTokens": meta.thoughtTokens ?? -1,
+                    "outputTokens": meta.outputTokens ?? -1,
                     "latencyMs": latencyMs
                 ])
                 completion(.success(bp))
             } catch {
                 AmbientDiagnosticLogger.log(event: "ai_error", fields: [
                     "error": error.localizedDescription,
+                    "finishReason": meta.finishReason ?? "",
+                    "thoughtTokens": meta.thoughtTokens ?? -1,
+                    "outputTokens": meta.outputTokens ?? -1,
                     "latencyMs": latencyMs
                 ])
                 completion(.failure(error))
             }
         }.resume()
+    }
+
+    static func extractResponseMeta(from responseData: Data) -> (finishReason: String?, thoughtTokens: Int?, outputTokens: Int?) {
+        guard let root = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any] else {
+            return (nil, nil, nil)
+        }
+        let finishReason = ((root["candidates"] as? [[String: Any]])?.first?["finishReason"]) as? String
+        let usage = root["usageMetadata"] as? [String: Any]
+        let thoughtTokens = usage?["thoughtsTokenCount"] as? Int
+        let outputTokens = usage?["candidatesTokenCount"] as? Int
+        return (finishReason, thoughtTokens, outputTokens)
     }
 
     static func extractCandidateText(from responseData: Data) throws -> String {

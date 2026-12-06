@@ -185,29 +185,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     private static func defaultWatchFileURL() -> URL {
-        // Walk up from executable/bundle or working directory to find repo root / scratchpad.md
-        var candidates: [URL] = [
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true),
-            Bundle.main.bundleURL.deletingLastPathComponent(),
-        ]
-        if let exe = Bundle.main.executableURL {
-            candidates.append(exe.deletingLastPathComponent())
-        }
-        let fm = FileManager.default
-        for start in candidates {
-            var cur = start
-            for _ in 0..<6 {
-                let scratch = cur.appendingPathComponent("scratchpad.md")
-                let gitDir = cur.appendingPathComponent(".git")
-                if fm.fileExists(atPath: scratch.path) || fm.fileExists(atPath: gitDir.path) {
-                    return scratch
-                }
-                let parent = cur.deletingLastPathComponent()
-                if parent.path == cur.path { break }
-                cur = parent
-            }
-        }
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("org.glyphmatter.mascot.v1", isDirectory: true)
         return appSupport.appendingPathComponent("scratchpad.md")
     }
@@ -599,6 +577,11 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let openWatchItem = NSMenuItem(title: "執筆ファイルを開く (\(watchFileURL.lastPathComponent))", action: #selector(openWatchFile), keyEquivalent: "")
         openWatchItem.target = self
         menu.addItem(openWatchItem)
+
+        let displayPath = (watchFileURL.path as NSString).abbreviatingWithTildeInPath
+        let watchPathItem = NSMenuItem(title: "監視先: \(displayPath)", action: nil, keyEquivalent: "")
+        watchPathItem.isEnabled = false
+        menu.addItem(watchPathItem)
 
         let chooseWatchItem = NSMenuItem(title: "監視する執筆ファイルを選ぶ…", action: #selector(chooseWatchFile), keyEquivalent: "")
         chooseWatchItem.target = self

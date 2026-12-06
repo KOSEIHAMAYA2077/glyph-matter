@@ -266,6 +266,11 @@ enum MascotTestRunner {
         let dedupOut = dedupQueue.dequeueIfReady(cooldownRemaining: 0.0) ?? ""
         assertTrue(dedupOut == "漁船が港に泊まる。\n灯台が遠く光る。", "cumulative snapshot deduplicates previous part cleanly: \(dedupOut)")
 
+        // 12. Vertex response finishReason & usageMetadata extraction
+        let maxTokensPayload = #"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"{\"motif\":\"自転車\","}]}}],"usageMetadata":{"thoughtsTokenCount":989,"candidatesTokenCount":1059}}"#
+        let meta = VertexModelerClient.extractResponseMeta(from: Data(maxTokensPayload.utf8))
+        assertTrue(meta.finishReason == "MAX_TOKENS" && meta.thoughtTokens == 989 && meta.outputTokens == 1059, "extracts MAX_TOKENS and token counts cleanly")
+
         print("Mascot Swift unit tests passed!")
     }
 }
