@@ -1,4 +1,5 @@
 import Foundation
+import NaturalLanguage
 import simd
 
 /// Compute newly inserted substring between `prev` and `next`.
@@ -190,15 +191,189 @@ final class FileDeltaWatcher {
         guard let nextText = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
         let delta = computeTextDelta(prev: lastText, next: nextText)
         lastText = nextText
-        let trimmed = delta.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
+        if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             DispatchQueue.main.async { [onDelta] in
-                onDelta(trimmed)
+                onDelta(delta)
             }
         }
     }
 
     deinit {
         stop()
+    }
+}
+
+struct DistilledKeywords {
+    let keywords: [(word: String, weight: Double)]
+    let isLikelyDialogueOnly: Bool
+
+    var formattedPayload: String {
+        guard !keywords.isEmpty else { return "" }
+        let items = keywords.map { "\($0.word)(\(Int($0.weight.rounded())))" }.joined(separator: ", ")
+        return "場面キーワード(重み順): \(items)"
+    }
+}
+
+enum LocalKeywordDistiller {
+    private static let stopwords: Set<String> = [
+        "こと", "もの", "それ", "これ", "あれ", "ここ", "そこ", "私", "僕", "俺",
+        "彼", "彼女", "人", "方", "時", "今", "前", "後", "中", "上", "下",
+        "よう", "そう", "ため", "ところ", "自分", "気", "感じ", "思う", "言う",
+        "する", "ある", "いる", "なる", "できる", "ない", "られる", "しまう",
+        "くる", "いく", "見る", "聞く", "知る", "持つ", "出る", "入る", "行く",
+        "来る", "話す", "うん", "そう", "じゃあ", "また"
+    ]
+
+    private static let sensoryAnchors: Set<String> = [
+        "光", "影", "雨", "雪", "風", "霧", "夜", "朝", "夕", "空", "海", "星", "月",
+        "火", "炎", "煙", "湯気", "匂い", "香り", "音", "声", "冷たい", "暖かい", "濡れた",
+        "赤い", "青い", "白い", "黒い", "静か", "透明", "猫", "鳥", "魚", "花", "木", "森",
+        "駅", "窓", "傘", "時計", "コーヒー", "珈琲", "紅茶", "本", "手紙", "鍵", "鏡",
+        "階段", "橋", "船", "電車", "塔"
+    ]
+
+    static func distill(_ text: String, maxKeywords: Int = 16) -> DistilledKeywords {
+        let nonEmptyLines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let dialogueLines = nonEmptyLines.filter { line in
+            line.hasPrefix("「") || line.hasPrefix("『") || line.hasPrefix("\"") || line.hasPrefix("“")
+        }.count
+        let dialogueLineRatio = nonEmptyLines.isEmpty ? 0.0 : Double(dialogueLines) / Double(nonEmptyLines.count)
+
+        var scores: [String: Double] = [:]
+
+        let englishStopwords: Set<String> = [
+            "the", "and", "for", "that", "this", "with", "from", "are", "was",
+            "were", "have", "has", "had", "not", "but", "you", "your", "they",
+            "them", "she", "her", "his", "him", "its"
+        ]
+
+        func isKanji(_ s: UnicodeScalar) -> Bool {
+            (0x4E00...0x9FFF).contains(s.value) || (0x3400...0x4DBF).contains(s.value)
+        }
+        func isKatakana(_ s: UnicodeScalar) -> Bool {
+            (0x30A0...0x30FF).contains(s.value)
+        }
+        func isHiragana(_ s: UnicodeScalar) -> Bool {
+            (0x3040...0x309F).contains(s.value)
+        }
+        func isASCIIAlpha(_ s: UnicodeScalar) -> Bool {
+            (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value)
+        }
+        func isSingleHiragana(_ s: String) -> Bool {
+            let scalars = Array(s.unicodeScalars)
+            return scalars.count == 1 && isHiragana(scalars[0])
+        }
+
+        func addScore(_ word: String, _ delta: Double) {
+            let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !stopwords.contains(clean), !isSingleHiragana(clean) else { return }
+            scores[clean, default: 0] += delta
+        }
+
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { tokenRange, _ in
+            let token = String(text[tokenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty, !stopwords.contains(token), !isSingleHiragana(token), !token.hasSuffix("っ") else {
+                return true
+            }
+            let scalars = Array(token.unicodeScalars)
+            let hasKanjiOrKatakana = scalars.contains { isKanji($0) || isKatakana($0) }
+            let allKanjiOrKatakana = !scalars.isEmpty && scalars.allSatisfy { isKanji($0) || isKatakana($0) || $0.value == 0x30FC }
+            let allHiragana = !scalars.isEmpty && scalars.allSatisfy { isHiragana($0) }
+            let allASCIIAlpha = !scalars.isEmpty && scalars.allSatisfy { isASCIIAlpha($0) }
+
+            let baseScore: Double
+            if allKanjiOrKatakana {
+                baseScore = 2.0
+            } else if hasKanjiOrKatakana && token.hasSuffix("い") {
+                baseScore = 1.2
+            } else if hasKanjiOrKatakana {
+                baseScore = 0.6
+            } else if allHiragana {
+                baseScore = sensoryAnchors.contains(token) ? 1.2 : 0.0
+            } else if allASCIIAlpha {
+                let lower = token.lowercased()
+                baseScore = (lower.count >= 3 && !englishStopwords.contains(lower)) ? 1.5 : 0.0
+            } else {
+                baseScore = 0.0
+            }
+
+            if baseScore > 0 {
+                let anchorBonus = sensoryAnchors.contains(token) ? 1.4 : 0.0
+                addScore(token, baseScore + anchorBonus)
+            }
+            return true
+        }
+
+        let sorted = scores
+            .map { (word: $0.key, weight: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.weight != rhs.weight { return lhs.weight > rhs.weight }
+                return lhs.word < rhs.word
+            }
+        let topKeywords = Array(sorted.prefix(maxKeywords))
+        let isLikelyDialogueOnly = (dialogueLineRatio >= 0.72 && topKeywords.count < 2)
+        return DistilledKeywords(keywords: topKeywords, isLikelyDialogueOnly: isLikelyDialogueOnly)
+    }
+}
+
+final class SceneWritingBuffer {
+    var idleFlushSeconds: TimeInterval = 5.5
+    var minParagraphChars: Int = 35
+    var minIdleChars: Int = 24
+    var maxPendingChars: Int = 180
+
+    private var pendingText: String = ""
+    private var recentContext: String = ""
+    private var lastAppendTime: TimeInterval = 0
+
+    var pendingNonWhitespaceCount: Int {
+        pendingText.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+    }
+
+    func append(_ delta: String, now: TimeInterval) -> String? {
+        let hadTrailingNewline = pendingText.hasSuffix("\n") || pendingText.hasSuffix("\r\n")
+        pendingText += delta
+        lastAppendTime = now
+
+        let hasParagraphBreak = delta.contains("\n\n")
+            || delta.contains("\r\n\r\n")
+            || (hadTrailingNewline && delta.hasPrefix("\n"))
+
+        if hasParagraphBreak && pendingNonWhitespaceCount >= minParagraphChars {
+            return flush()
+        }
+        if pendingNonWhitespaceCount >= maxPendingChars {
+            return flush()
+        }
+        return nil
+    }
+
+    func checkIdleFlush(now: TimeInterval) -> String? {
+        guard pendingNonWhitespaceCount >= minIdleChars,
+              (now - lastAppendTime) >= idleFlushSeconds else {
+            return nil
+        }
+        return flush()
+    }
+
+    private func flush() -> String {
+        let trimmed = pendingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingText = ""
+        guard !trimmed.isEmpty else { return recentContext }
+        let combined = recentContext.isEmpty ? trimmed : "\(recentContext)\n\(trimmed)"
+        let scene = String(combined.suffix(650))
+        recentContext = String(scene.suffix(400))
+        return scene
+    }
+
+    func reset() {
+        pendingText = ""
+        recentContext = ""
+        lastAppendTime = 0
     }
 }

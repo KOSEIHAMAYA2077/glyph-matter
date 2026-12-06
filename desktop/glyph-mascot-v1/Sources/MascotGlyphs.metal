@@ -12,7 +12,7 @@ struct Uniforms {
     float4 wordTime1; float4 wordTime2; float4 wordTime3; float4 wordTime4;
     float4 previousWordSeeds; float4 previousWordTime1; float4 previousWordTime2; float4 previousWordTime3; float4 previousWordTime4;
     float4 styleParams; // x: inkStyle (0=sumiDark, 1=chalkLight, 2=accentColor), y: showOutline (0/1), z: gridU, w: gridV
-    float4 accentColor; // rgb: accent color, w: unused
+    float4 accentColor; // rgb: accent color, w: morphDurationSeconds
     float4 juiceParams; // x: feedBoost, y: sleepFactor, z: touchGlow, w: flowPhase
     uint4 meshFlags;    // x: customActive, y: customSampleCount, z: prevCustomActive, w: prevSampleCount
 };
@@ -335,7 +335,8 @@ vertex SilhouetteRaster silhouetteVertex(
     f = normalizeFrame(f);
     float3 pos = f.p * u.body.z * (u.mode.x == 0 ? 1.2 : 1.0);
 
-    float blend = smoothstep(0.0, 1.6, t - u.params.z);
+    float morphDur = max(0.5, u.accentColor.w);
+    float blend = smoothstep(0.0, morphDur, t - u.params.z);
     if (blend < 1.0 && u.mode.x != u.mode.y) {
         Frame pf = evaluatePartFrame(u.mode.y, uu, vv, u.params.z, u.mode.w, part, u.previousWordSeeds, u.previousWordTime1, u.previousWordTime2, u.previousWordTime3, u.previousWordTime4, rig.matrices + 9);
         float3 ppos = pf.p * u.body.z * (u.mode.y == 0 ? 1.2 : 1.0);
@@ -362,8 +363,10 @@ vertex SilhouetteRaster meshSilhouetteVertex(
 ) {
     MeshVertex mv = verts[vertexID];
     float t = u.body.x;
-    float blend = smoothstep(0.0, 1.2, t - u.params.z);
-    float morphPop = mix(0.84, 1.0, blend);
+    float morphDur = max(0.5, u.accentColor.w);
+    float popDur = min(morphDur, 6.0);
+    float blend = smoothstep(0.0, popDur, max(0.0, t - u.params.z));
+    float morphPop = mix(0.90, 1.0, blend);
     float3 pos = mv.position.xyz * u.body.z * morphPop;
     pos = applyJuiceDeform(pos, t, u);
     float3 nrm = length(mv.normal.xyz) > 1e-5 ? normalize(mv.normal.xyz) : float3(0.0, 1.0, 0.0);
@@ -389,11 +392,21 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
     float edge = smoothstep(0.32, 0.78, rim);
 
     // u.styleParams.y: 0=off, 1=softVeil, 2=autoAdaptive (veil + morph/touch rim), 3=alwaysOn
+    float morphDur = max(0.5, u.accentColor.w);
+    float sinceSwitch = max(0.0, u.body.x - u.params.z);
+    float veilFade = (morphDur > 4.0) ? smoothstep(0.0, morphDur * 0.35, sinceSwitch) : 1.0;
+
     float rimWeight = 0.0;
     if (u.styleParams.y >= 2.5) {
         rimWeight = 1.0;
     } else if (u.styleParams.y >= 1.5) {
-        float morphReveal = 1.0 - smoothstep(0.6, 3.2, max(0.0, u.body.x - u.params.z));
+        float morphReveal;
+        if (morphDur <= 4.0) {
+            morphReveal = 1.0 - smoothstep(0.6, 3.2, sinceSwitch);
+        } else {
+            float p = sinceSwitch / morphDur;
+            morphReveal = smoothstep(0.18, 0.65, p) * (1.0 - smoothstep(0.75, 1.18, p)) * 0.52;
+        }
         rimWeight = clamp(max(morphReveal, u.juiceParams.z), 0.0, 1.0);
     }
     float rimFactor = edge * rimWeight;
@@ -403,7 +416,7 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
         float3 mistBase = float3(0.14, 0.17, 0.22);
         float3 rimCol = mix(float3(0.08, 0.10, 0.14), u.accentColor.rgb * 0.65, u.juiceParams.z * 0.55);
         float3 col = mix(mistBase, rimCol, rimFactor);
-        float alpha = mix(0.08, 0.52, rimFactor) * sleepDim;
+        float alpha = mix(0.08, 0.52, rimFactor) * sleepDim * veilFade;
         return float4(col, alpha);
     }
 
@@ -411,7 +424,7 @@ fragment float4 silhouetteFragment(SilhouetteRaster r [[stage_in]], constant Uni
     float3 baseCol = float3(0.03, 0.04, 0.07) * sleepDim;
     float3 rimCol = clamp(mix(float3(0.92, 0.95, 1.0), u.accentColor.rgb, u.styleParams.x >= 1.5 ? 0.65 : 0.30 * u.juiceParams.z) * sleepDim, 0.0, 1.0);
     float3 col = mix(baseCol, rimCol, rimFactor);
-    float alpha = mix(0.26, 0.72, rimFactor) * sleepDim;
+    float alpha = mix(0.26, 0.72, rimFactor) * sleepDim * veilFade;
     return float4(col, alpha);
 }
 
@@ -496,7 +509,12 @@ vertex Raster glyphVertex(
     }
     f = normalizeFrame(f);
 
-    float blend = smoothstep(0.0, 1.6, t - u.params.z);
+    float morphDur = max(0.5, u.accentColor.w);
+    float sinceSwitch = max(0.0, t - u.params.z);
+    float stagger = (morphDur > 4.0) ? (randomUnit(g.identity.x * 747796405u + 2891336453u) * morphDur * 0.42) : 0.0;
+    float localSpan = max(0.5, morphDur - stagger);
+    float blend = smoothstep(0.0, localSpan, max(0.0, sinceSwitch - stagger * 0.65));
+
     float3 center = f.p * u.body.z * ((u.meshFlags.x == 0u && u.mode.x == 0u) ? 1.2 : 1.0);
     if (blend < 1.0 && (u.meshFlags.x != u.meshFlags.z || u.meshFlags.x == 1u || u.mode.x != u.mode.y)) {
         float3 prevCenter;
@@ -509,7 +527,10 @@ vertex Raster glyphVertex(
                 : surface(u.mode.y, g.material.xy, u.params.z, u.mode.w, g.identity.x, u.previousWordSeeds, u.previousWordTime1, u.previousWordTime2, u.previousWordTime3, u.previousWordTime4);
             prevCenter = pf.p * u.body.z * (u.mode.y == 0 ? 1.2 : 1.0);
         }
-        center = mix(prevCenter, center, blend);
+        float arcAmp = (morphDur > 4.0) ? (0.14 * sin(M_PI_F * blend)) : 0.0;
+        float arcAng = randomUnit(g.identity.x * 2246822519u + 7u) * TAU + t * 0.25;
+        float3 driftArc = float3(cos(arcAng), 0.35 * sin(arcAng * 0.7), sin(arcAng)) * arcAmp;
+        center = mix(prevCenter, center, blend) + driftArc;
     }
     if (u.mode.z == 1) center = float3(.018 * sin(t * 1.3), .024 * sin(t * .9), .012 * sin(t));
 

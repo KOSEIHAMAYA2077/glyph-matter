@@ -1,5 +1,6 @@
 import AppKit
 import MetalKit
+import UniformTypeIdentifiers
 
 final class MascotPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -121,6 +122,27 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var eatenTodayCount: Int = 0
     var visitedShapes: Set<MetalShape> = [.jellyfish]
     var visitedMotifs: Set<String> = ["クラゲ"]
+    var sessionTrail: [String] = ["クラゲ"]
+    var sceneBuffer = SceneWritingBuffer()
+    var sceneIdleTimer: Timer?
+    var privacyKeywordsOnly: Bool = {
+        if UserDefaults.standard.object(forKey: "mascotPrivacyKeywordsOnly") != nil {
+            return UserDefaults.standard.bool(forKey: "mascotPrivacyKeywordsOnly")
+        }
+        return true
+    }()
+    lazy var watchFileURL: URL = {
+        if let arg = argument("--watch-file") {
+            return URL(fileURLWithPath: arg)
+        }
+        if let savedPath = UserDefaults.standard.string(forKey: "mascotWatchFilePath") {
+            let url = URL(fileURLWithPath: savedPath)
+            if FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path) {
+                return url
+            }
+        }
+        return Self.defaultWatchFileURL()
+    }()
     var currentSize: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: "mascotWindowSize")
         return saved >= 220 ? CGFloat(min(680, max(220, saved))) : 460
@@ -302,7 +324,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             try r.exportSpecimenCard(
                 to: outputDir.appendingPathComponent("specimen-card.png"),
                 eatenToday: 128,
-                visitedShapes: [.jellyfish, .bird, .butterfly]
+                visitedShapes: [.jellyfish, .bird, .butterfly],
+                motifTrail: ["クラゲ", "雨の駅", "傘", "猫"]
             )
 
             if let coffee = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[0]) {
@@ -506,13 +529,17 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     private func setupWatcher() {
-        let watchURL = argument("--watch-file").map { URL(fileURLWithPath: $0) } ?? Self.defaultWatchFileURL()
-        let w = FileDeltaWatcher(fileURL: watchURL) { [weak self] delta in
+        let w = FileDeltaWatcher(fileURL: watchFileURL) { [weak self] delta in
             guard let self, self.watchEnabled else { return }
             self.ingestText(delta, sourceLabel: "scratchpad")
         }
         w.start()
         watcher = w
+
+        sceneIdleTimer?.invalidate()
+        sceneIdleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkAmbientIdleFlush()
+        }
 
         enterBridge.onSubmit = { [weak self] text, appName in
             guard let self, self.enterSyncEnabled else { return }
@@ -528,8 +555,32 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         }
         if GlobalEnterBridge.isTrusted() {
             enterSyncEnabled = enterBridge.start()
-            refreshStatusMenu()
         }
+        refreshStatusMenu()
+    }
+
+    private func switchWatchFile(to url: URL) {
+        watcher?.stop()
+        watchFileURL = url
+        UserDefaults.standard.set(url.path, forKey: "mascotWatchFilePath")
+        sceneBuffer.reset()
+        let w = FileDeltaWatcher(fileURL: url) { [weak self] delta in
+            guard let self, self.watchEnabled else { return }
+            self.ingestText(delta, sourceLabel: "scratchpad")
+        }
+        w.start()
+        watcher = w
+        flashStatus("監視: \(url.lastPathComponent)")
+        refreshStatusMenu()
+    }
+
+    private func recordTrail(_ title: String) {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        if sessionTrail.last != clean {
+            sessionTrail.append(clean)
+        }
+        visitedMotifs.insert(clean)
     }
 
     private func setupMenuBar() {
@@ -542,36 +593,56 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func buildMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let feedItem = NSMenuItem(title: "言葉を食べさせる…", action: #selector(openInputPill), keyEquivalent: "")
-        feedItem.target = self
-        menu.addItem(feedItem)
+        // Primary writing companion controls
+        let openWatchItem = NSMenuItem(title: "執筆ファイルを開く (\(watchFileURL.lastPathComponent))", action: #selector(openWatchFile), keyEquivalent: "")
+        openWatchItem.target = self
+        menu.addItem(openWatchItem)
+
+        let chooseWatchItem = NSMenuItem(title: "監視する執筆ファイルを選ぶ…", action: #selector(chooseWatchFile), keyEquivalent: "")
+        chooseWatchItem.target = self
+        menu.addItem(chooseWatchItem)
+
+        let watchItem = NSMenuItem(title: "執筆ファイル自動連動", action: #selector(toggleWatch), keyEquivalent: "")
+        watchItem.target = self
+        watchItem.state = watchEnabled ? .on : .off
+        menu.addItem(watchItem)
+
+        let trusted = GlobalEnterBridge.isTrusted()
+        let enterTitle = trusted
+            ? "他アプリのEnter連動"
+            : "他アプリのEnter連動 (要アクセシビリティ許可)"
+        let enterItem = NSMenuItem(title: enterTitle, action: #selector(toggleGlobalEnter), keyEquivalent: "")
+        enterItem.target = self
+        enterItem.state = (trusted && enterSyncEnabled) ? .on : .off
+        menu.addItem(enterItem)
+
+        if !trusted {
+            let permItem = NSMenuItem(title: "アクセシビリティ設定を開く…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+            permItem.target = self
+            menu.addItem(permItem)
+        }
+
+        let privacyItem = NSMenuItem(title: "原稿プライバシー保護（単語のみ送信）", action: #selector(togglePrivacyMode), keyEquivalent: "")
+        privacyItem.target = self
+        privacyItem.state = privacyKeywordsOnly ? .on : .off
+        menu.addItem(privacyItem)
+
         menu.addItem(.separator())
 
-        // Shapes submenu
-        let shapeRoot = NSMenuItem(title: "形を選ぶ (\(renderer?.currentMotifLabel ?? "クラゲ"))", action: nil, keyEquivalent: "")
-        let shapeMenu = NSMenu()
-        for shape in MetalShape.allCases {
-            let item = NSMenuItem(title: shape.label, action: #selector(selectShape(_:)), keyEquivalent: "")
-            item.tag = shape.rawValue
-            item.target = self
-            item.state = (renderer?.isCustomMeshActive != true && renderer?.matter.state.shape == shape) ? .on : .off
-            shapeMenu.addItem(item)
+        // Session trail & specimen card
+        let trailRoot = NSMenuItem(title: "今日の変遷 (\(sessionTrail.count)件)", action: nil, keyEquivalent: "")
+        let trailMenu = NSMenu()
+        for (idx, title) in sessionTrail.enumerated() {
+            let entryItem = NSMenuItem(title: "\(idx + 1). \(title)", action: nil, keyEquivalent: "")
+            entryItem.isEnabled = false
+            trailMenu.addItem(entryItem)
         }
-        shapeRoot.submenu = shapeMenu
-        menu.addItem(shapeRoot)
-
-        // Built-in local 3D SDF showcase models
-        let sdfRoot = NSMenuItem(title: "サンプル3D造形を試す (ローカルSDF)", action: nil, keyEquivalent: "")
-        let sdfMenu = NSMenu()
-        for (idx, bp) in ProceduralSDFModeler.builtinBlueprints.enumerated() {
-            let item = NSMenuItem(title: bp.motif, action: #selector(selectBuiltinSDF(_:)), keyEquivalent: "")
-            item.tag = idx
-            item.target = self
-            item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == bp.motif) ? .on : .off
-            sdfMenu.addItem(item)
-        }
-        sdfRoot.submenu = sdfMenu
-        menu.addItem(sdfRoot)
+        trailMenu.addItem(.separator())
+        let saveTrailCardItem = NSMenuItem(title: "今日の標本カードを保存 (PNG)…", action: #selector(saveSpecimenCard), keyEquivalent: "s")
+        saveTrailCardItem.target = self
+        trailMenu.addItem(saveTrailCardItem)
+        trailRoot.submenu = trailMenu
+        menu.addItem(trailRoot)
 
         // Saved AI 3D sculptures grouped by motif (with multi-variant submenus)
         let groups = vertexClient.groupedLibrary
@@ -619,6 +690,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             regenItem.target = self
             menu.addItem(regenItem)
         }
+
+        menu.addItem(.separator())
 
         // Visual style submenu
         let styleRoot = NSMenuItem(title: "見た目スタイル", action: nil, keyEquivalent: "")
@@ -677,6 +750,36 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
         menu.addItem(.separator())
 
+        let feedItem = NSMenuItem(title: "手動テスト入力（デバッグ用）…", action: #selector(openInputPill), keyEquivalent: "")
+        feedItem.target = self
+        menu.addItem(feedItem)
+
+        // Shapes submenu
+        let shapeRoot = NSMenuItem(title: "形を選ぶ (\(renderer?.currentMotifLabel ?? "クラゲ"))", action: nil, keyEquivalent: "")
+        let shapeMenu = NSMenu()
+        for shape in MetalShape.allCases {
+            let item = NSMenuItem(title: shape.label, action: #selector(selectShape(_:)), keyEquivalent: "")
+            item.tag = shape.rawValue
+            item.target = self
+            item.state = (renderer?.isCustomMeshActive != true && renderer?.matter.state.shape == shape) ? .on : .off
+            shapeMenu.addItem(item)
+        }
+        shapeRoot.submenu = shapeMenu
+        menu.addItem(shapeRoot)
+
+        // Built-in local 3D SDF showcase models
+        let sdfRoot = NSMenuItem(title: "サンプル3D造形を試す (ローカルSDF)", action: nil, keyEquivalent: "")
+        let sdfMenu = NSMenu()
+        for (idx, bp) in ProceduralSDFModeler.builtinBlueprints.enumerated() {
+            let item = NSMenuItem(title: bp.motif, action: #selector(selectBuiltinSDF(_:)), keyEquivalent: "")
+            item.tag = idx
+            item.target = self
+            item.state = (renderer?.isCustomMeshActive == true && renderer?.currentMotifLabel == bp.motif) ? .on : .off
+            sdfMenu.addItem(item)
+        }
+        sdfRoot.submenu = sdfMenu
+        menu.addItem(sdfRoot)
+
         let vertexToggle = NSMenuItem(title: "AI 3Dモデリング (Vertex AI)", action: #selector(toggleVertexModeling), keyEquivalent: "")
         vertexToggle.target = self
         vertexToggle.state = (vertexClient.isEnabled && vertexClient.isConfigured) ? .on : .off
@@ -694,34 +797,10 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         ctItem.state = clickThrough ? .on : .off
         menu.addItem(ctItem)
 
-        let watchItem = NSMenuItem(title: "scratchpad.md 自動連動", action: #selector(toggleWatch), keyEquivalent: "")
-        watchItem.target = self
-        watchItem.state = watchEnabled ? .on : .off
-        menu.addItem(watchItem)
-
-        let trusted = GlobalEnterBridge.isTrusted()
-        let enterTitle = trusted
-            ? "他アプリのEnter連動"
-            : "他アプリのEnter連動 (要アクセシビリティ許可)"
-        let enterItem = NSMenuItem(title: enterTitle, action: #selector(toggleGlobalEnter), keyEquivalent: "")
-        enterItem.target = self
-        enterItem.state = (trusted && enterSyncEnabled) ? .on : .off
-        menu.addItem(enterItem)
-
-        if !trusted {
-            let permItem = NSMenuItem(title: "アクセシビリティ設定を開く…", action: #selector(openAccessibilitySettings), keyEquivalent: "")
-            permItem.target = self
-            menu.addItem(permItem)
-        }
-
         let soundItem = NSMenuItem(title: "ASMR サウンド", action: #selector(toggleSound), keyEquivalent: "")
         soundItem.target = self
         soundItem.state = soundEngine.enabled ? .on : .off
         menu.addItem(soundItem)
-
-        let saveItem = NSMenuItem(title: "今日の標本カードを保存 (PNG)…", action: #selector(saveSpecimenCard), keyEquivalent: "s")
-        saveItem.target = self
-        menu.addItem(saveItem)
 
         let sleepTitle = (renderer?.isSleeping == true) ? "起こす" : "うたた寝させる"
         let sleepItem = NSMenuItem(title: sleepTitle, action: #selector(toggleSleep), keyEquivalent: "")
@@ -803,91 +882,159 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     private func ingestText(_ text: String, sourceLabel: String) {
+        let isManual = (sourceLabel == "input")
         let charCount = max(1, MetalMatter.split(text).count)
         let repeats = max(1, min(64, Int(ceil(260.0 / Double(charCount)))))
-        let assoc = association.ingest(text, now: renderer.matter.state.time)
-        let explicitShape = MetalShape.inText(text)
-        let ink = MetalInk.inText(text) ?? assoc.ink
         let previousShape = renderer.matter.state.shape
         let wasCustom = renderer.isCustomMeshActive
-        let res = renderer.matter.add(text, repeatCount: repeats, ink: ink)
 
-        let offlineSDF = (explicitShape == nil) ? ProceduralSDFModeler.matchBuiltinBlueprint(for: text) : nil
-        let willUseRemoteAI = vertexClient.isEnabled && vertexClient.isConfigured && explicitShape == nil
+        if isManual {
+            let assoc = association.ingest(text, now: renderer.matter.state.time)
+            let explicitShape = MetalShape.inText(text)
+            let ink = MetalInk.inText(text) ?? assoc.ink
+            let res = renderer.matter.add(text, repeatCount: repeats, ink: ink)
 
-        if let explicitShape {
-            association.setManualShape(explicitShape, now: renderer.matter.state.time)
-            renderer.accentInk = ink
-            renderer.changeShape(explicitShape)
-        } else if !willUseRemoteAI, let offlineSDF {
-            sculptBlueprintInBackground(offlineSDF, statusTag: sourceLabel == "input" ? "造形" : "連動")
-        } else if assoc.switched && !willUseRemoteAI {
-            renderer.accentInk = assoc.ink
-            renderer.changeShape(assoc.shape)
-        }
+            let offlineSDF = (explicitShape == nil) ? ProceduralSDFModeler.matchBuiltinBlueprint(for: text) : nil
+            let willUseRemoteAI = vertexClient.isEnabled && vertexClient.isConfigured && explicitShape == nil
 
-        let didTransform = (!wasCustom && renderer.matter.state.shape != previousShape) || (wasCustom && !renderer.isCustomMeshActive)
-        visitedShapes.insert(renderer.matter.state.shape)
-        eatenTodayCount += res.added
-        try? renderer.rebuild()
-        renderer.triggerFeed()
-        if didTransform {
-            soundEngine.playTransform()
-        } else if res.added > 0 {
-            soundEngine.playEat(charCount: charCount)
-        }
-        if res.added > 0 {
-            let tag = sourceLabel == "scratchpad" ? "連動" : (sourceLabel == "input" ? "追加" : sourceLabel)
-            flashStatus("\(tag): \(renderer.currentMotifLabel)")
-        }
-        refreshStatusMenu()
+            if let explicitShape {
+                association.setManualShape(explicitShape, now: renderer.matter.state.time)
+                renderer.accentInk = ink
+                renderer.changeShape(explicitShape, morphDuration: MascotRenderer.manualMorphDuration)
+                recordTrail(explicitShape.label)
+            } else if !willUseRemoteAI, let offlineSDF {
+                sculptBlueprintInBackground(offlineSDF, statusTag: "造形", morphDuration: MascotRenderer.manualMorphDuration)
+            } else if assoc.switched && !willUseRemoteAI {
+                renderer.accentInk = assoc.ink
+                renderer.changeShape(assoc.shape, morphDuration: MascotRenderer.manualMorphDuration)
+                recordTrail(assoc.shape.label)
+            }
 
-        if willUseRemoteAI {
-            lastSculptPromptText = text
-            let isManual = (sourceLabel == "input")
-            vertexClient.requestBlueprint(
-                for: text,
-                bypassCooldown: isManual,
-                forceNewVariant: false,
-                onRemoteStart: { [weak self] in
-                    DispatchQueue.main.async { self?.flashStatus("モデリング中…") }
-                },
-                completion: { [weak self] result in
-                    guard let self else { return }
-                    switch result {
-                    case .success(let blueprint):
-                        if let blueprint {
-                            self.sculptBlueprintInBackground(blueprint, statusTag: "造形")
-                        }
-                    case .failure(let err):
-                        let isTimeout = (err as? URLError)?.code == .timedOut
-                            || err.localizedDescription.lowercased().contains("timed out")
-                        let errLabel = isTimeout ? "AIタイムアウト" : "AI失敗"
-                        if let offlineSDF {
-                            DispatchQueue.main.async {
-                                self.flashStatus("\(errLabel)→ローカル造形")
+            let didTransform = (!wasCustom && renderer.matter.state.shape != previousShape) || (wasCustom && !renderer.isCustomMeshActive)
+            visitedShapes.insert(renderer.matter.state.shape)
+            eatenTodayCount += res.added
+            try? renderer.rebuild()
+            renderer.triggerFeed()
+            if didTransform {
+                soundEngine.playTransform()
+            } else if res.added > 0 {
+                soundEngine.playEat(charCount: charCount)
+            }
+            if res.added > 0 {
+                flashStatus("追加: \(renderer.currentMotifLabel)")
+            }
+            refreshStatusMenu()
+
+            if willUseRemoteAI {
+                lastSculptPromptText = text
+                vertexClient.requestBlueprint(
+                    for: text,
+                    bypassCooldown: true,
+                    forceNewVariant: false,
+                    mode: .manualTest,
+                    privacyKeywordsOnly: false,
+                    currentMotif: renderer.currentMotifLabel,
+                    onRemoteStart: { [weak self] in
+                        DispatchQueue.main.async { self?.flashStatus("モデリング中…") }
+                    },
+                    completion: { [weak self] result in
+                        guard let self else { return }
+                        switch result {
+                        case .success(let blueprint):
+                            if let blueprint {
+                                self.sculptBlueprintInBackground(blueprint, statusTag: "造形", morphDuration: MascotRenderer.manualMorphDuration)
                             }
-                            self.sculptBlueprintInBackground(offlineSDF, statusTag: "\(errLabel)→ローカル")
-                        } else if isManual {
-                            DispatchQueue.main.async {
-                                self.flashStatus("AI造形失敗: \(err.localizedDescription)")
+                        case .failure(let err):
+                            let isTimeout = (err as? URLError)?.code == .timedOut
+                                || err.localizedDescription.lowercased().contains("timed out")
+                            let errLabel = isTimeout ? "AIタイムアウト" : "AI失敗"
+                            if let offlineSDF {
+                                DispatchQueue.main.async {
+                                    self.flashStatus("\(errLabel)→ローカル造形")
+                                }
+                                self.sculptBlueprintInBackground(offlineSDF, statusTag: "\(errLabel)→ローカル", morphDuration: MascotRenderer.manualMorphDuration)
+                            } else {
+                                DispatchQueue.main.async {
+                                    self.flashStatus("AI造形失敗: \(err.localizedDescription)")
+                                }
                             }
                         }
                     }
-                }
-            )
+                )
+            }
+            return
+        }
+
+        // Ambient writing companion path: eat prose quietly, morph slowly on scene boundary / pause
+        let ink = MetalInk.inText(text) ?? renderer.accentInk
+        let res = renderer.matter.add(text, repeatCount: repeats, ink: ink)
+        eatenTodayCount += res.added
+        try? renderer.rebuild()
+        renderer.triggerFeed()
+        if res.added > 0 {
+            soundEngine.playEat(charCount: charCount)
+        }
+        if let flushedScene = sceneBuffer.append(text, now: Date().timeIntervalSinceReferenceDate) {
+            distillAmbientScene(flushedScene)
         }
     }
 
-    private func sculptBlueprintInBackground(_ blueprint: SDFBlueprint, statusTag: String) {
+    private func checkAmbientIdleFlush() {
+        guard watchEnabled || enterSyncEnabled else { return }
+        if let scene = sceneBuffer.checkIdleFlush(now: Date().timeIntervalSinceReferenceDate) {
+            distillAmbientScene(scene)
+        }
+    }
+
+    private func distillAmbientScene(_ sceneText: String) {
+        lastSculptPromptText = sceneText
+        if vertexClient.isEnabled && vertexClient.isConfigured {
+            vertexClient.requestBlueprint(
+                for: sceneText,
+                bypassCooldown: false,
+                forceNewVariant: false,
+                mode: .ambientScene,
+                privacyKeywordsOnly: privacyKeywordsOnly,
+                currentMotif: renderer.currentMotifLabel,
+                onRemoteStart: nil,
+                completion: { [weak self] result in
+                    guard let self else { return }
+                    if case .success(let blueprint) = result, let blueprint {
+                        self.sculptBlueprintInBackground(
+                            blueprint,
+                            statusTag: nil,
+                            morphDuration: MascotRenderer.ambientMorphDuration
+                        )
+                    }
+                }
+            )
+        } else {
+            let assoc = association.ingest(sceneText, now: renderer.matter.state.time)
+            if assoc.switched {
+                renderer.accentInk = assoc.ink
+                renderer.changeShape(assoc.shape, morphDuration: MascotRenderer.ambientMorphDuration)
+                visitedShapes.insert(assoc.shape)
+                recordTrail(assoc.shape.label)
+                refreshStatusMenu()
+            }
+        }
+    }
+
+    private func sculptBlueprintInBackground(
+        _ blueprint: SDFBlueprint,
+        statusTag: String?,
+        morphDuration: Float = MascotRenderer.manualMorphDuration
+    ) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let model = ProceduralSDFModeler.buildModel(from: blueprint) else { return }
             DispatchQueue.main.async {
                 guard let self else { return }
-                self.renderer.applyCustomModel(model)
-                self.visitedMotifs.insert(model.displayTitle)
-                self.soundEngine.playTransform()
-                self.flashStatus("\(statusTag): \(model.displayTitle)")
+                self.renderer.applyCustomModel(model, morphDuration: morphDuration)
+                self.recordTrail(model.displayTitle)
+                if let statusTag {
+                    self.soundEngine.playTransform()
+                    self.flashStatus("\(statusTag): \(model.displayTitle)")
+                }
                 self.refreshStatusMenu()
             }
         }
@@ -905,9 +1052,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     @objc private func selectShape(_ sender: NSMenuItem) {
         guard let shape = MetalShape(rawValue: sender.tag) else { return }
         association.setManualShape(shape, now: renderer.matter.state.time)
-        renderer.changeShape(shape)
+        renderer.changeShape(shape, morphDuration: MascotRenderer.manualMorphDuration)
         visitedShapes.insert(shape)
-        visitedMotifs.insert(shape.label)
+        recordTrail(shape.label)
         renderer.poke()
         soundEngine.playTransform()
         flashStatus(shape.label)
@@ -918,7 +1065,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let all = ProceduralSDFModeler.builtinBlueprints
         guard sender.tag >= 0, sender.tag < all.count else { return }
         flashStatus("造形中…")
-        sculptBlueprintInBackground(all[sender.tag], statusTag: "サンプル造形")
+        sculptBlueprintInBackground(all[sender.tag], statusTag: "サンプル造形", morphDuration: MascotRenderer.manualMorphDuration)
     }
 
     @objc private func selectSavedSDF(_ sender: NSMenuItem) {
@@ -926,7 +1073,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         let entry = savedMenuEntries[sender.tag]
         lastSculptPromptText = entry.motif
         flashStatus("造形中…")
-        sculptBlueprintInBackground(entry.blueprint, statusTag: "図鑑")
+        sculptBlueprintInBackground(entry.blueprint, statusTag: "図鑑", morphDuration: MascotRenderer.manualMorphDuration)
     }
 
     @objc private func regenerateVariant() {
@@ -942,6 +1089,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             for: basePrompt,
             bypassCooldown: true,
             forceNewVariant: true,
+            mode: .manualTest,
+            privacyKeywordsOnly: false,
+            currentMotif: renderer.currentMotifLabel,
             onRemoteStart: { [weak self] in
                 DispatchQueue.main.async { self?.flashStatus("別造形を生成中…") }
             },
@@ -950,7 +1100,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 switch result {
                 case .success(let blueprint):
                     if let blueprint {
-                        self.sculptBlueprintInBackground(blueprint, statusTag: "別造形")
+                        self.sculptBlueprintInBackground(blueprint, statusTag: "別造形", morphDuration: MascotRenderer.manualMorphDuration)
                     }
                 case .failure(let err):
                     DispatchQueue.main.async {
@@ -1088,7 +1238,8 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 try self.renderer.exportSpecimenCard(
                     to: url,
                     eatenToday: self.eatenTodayCount,
-                    visitedShapes: Array(self.visitedShapes)
+                    visitedShapes: Array(self.visitedShapes),
+                    motifTrail: self.sessionTrail
                 )
                 self.soundEngine.playTransform()
                 self.flashStatus("標本カード保存完了")
@@ -1199,9 +1350,34 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         refreshStatusMenu()
     }
 
+    @objc private func openWatchFile() {
+        NSWorkspace.shared.open(watchFileURL)
+    }
+
+    @objc private func chooseWatchFile() {
+        let openPanel = NSOpenPanel()
+        openPanel.title = "監視する執筆ファイルを選択"
+        openPanel.canChooseFiles = true
+        openPanel.canChooseDirectories = false
+        openPanel.allowsMultipleSelection = false
+        openPanel.allowedContentTypes = [.plainText, UTType(filenameExtension: "md") ?? .plainText]
+        openPanel.directoryURL = watchFileURL.deletingLastPathComponent()
+        NSApp.activate(ignoringOtherApps: true)
+        if openPanel.runModal() == .OK, let url = openPanel.url {
+            switchWatchFile(to: url)
+        }
+    }
+
+    @objc private func togglePrivacyMode() {
+        privacyKeywordsOnly.toggle()
+        UserDefaults.standard.set(privacyKeywordsOnly, forKey: "mascotPrivacyKeywordsOnly")
+        flashStatus(privacyKeywordsOnly ? "原稿プライバシー保護 ON（単語のみ送信）" : "原稿プライバシー保護 OFF（場面文送信）")
+        refreshStatusMenu()
+    }
+
     @objc private func toggleWatch() {
         watchEnabled.toggle()
-        flashStatus(watchEnabled ? "自動連動 ON" : "自動連動 OFF")
+        flashStatus(watchEnabled ? "執筆ファイル自動連動 ON" : "執筆ファイル自動連動 OFF")
         refreshStatusMenu()
     }
 
@@ -1247,9 +1423,13 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     }
 
     @objc private func resetToSeed() {
+        sceneBuffer.reset()
+        sessionTrail = ["クラゲ"]
+        visitedShapes = [.jellyfish]
+        visitedMotifs = ["クラゲ"]
         renderer.matter = MetalMatter()
         try? renderer.rebuild()
-        renderer.changeShape(.jellyfish)
+        renderer.changeShape(.jellyfish, morphDuration: MascotRenderer.manualMorphDuration)
         flashStatus("@ リセット")
         refreshStatusMenu()
     }

@@ -32,6 +32,11 @@ enum VertexModelerError: Error, LocalizedError {
     }
 }
 
+enum SculpturePromptMode {
+    case ambientScene
+    case manualTest
+}
+
 final class VertexModelerClient {
     static let defaultModel = "gemini-4-hydrogen"
     static let supportedModels = [
@@ -241,6 +246,9 @@ final class VertexModelerClient {
         for text: String,
         bypassCooldown: Bool,
         forceNewVariant: Bool = false,
+        mode: SculpturePromptMode = .manualTest,
+        privacyKeywordsOnly: Bool = false,
+        currentMotif: String? = nil,
         onRemoteStart: (() -> Void)? = nil,
         completion: @escaping (Result<SDFBlueprint?, Error>) -> Void
     ) {
@@ -250,8 +258,20 @@ final class VertexModelerClient {
             return
         }
 
-        let key = normalizedKey(trimmed)
-        let related = existingVariants(matching: trimmed)
+        let effectiveInputText: String
+        if mode == .ambientScene && privacyKeywordsOnly {
+            let distilled = LocalKeywordDistiller.distill(trimmed)
+            if distilled.keywords.isEmpty || distilled.isLikelyDialogueOnly {
+                completion(.success(nil))
+                return
+            }
+            effectiveInputText = distilled.formattedPayload
+        } else {
+            effectiveInputText = trimmed
+        }
+
+        let key = normalizedKey(effectiveInputText)
+        let related = existingVariants(matching: effectiveInputText)
 
         if !forceNewVariant {
             if skipKeys.contains(key) {
@@ -297,10 +317,12 @@ final class VertexModelerClient {
         let projectId = effectiveProjectId
         queue.async { [weak self] in
             self?.performRemoteRequest(
-                text: trimmed,
+                text: effectiveInputText,
                 cacheKey: key,
                 existingVariants: existingVariantsList,
                 forceNewVariant: forceNewVariant,
+                mode: mode,
+                currentMotif: currentMotif,
                 apiKey: apiKey,
                 projectId: projectId,
                 model: model,
@@ -322,6 +344,8 @@ final class VertexModelerClient {
         cacheKey: String,
         existingVariants: [String],
         forceNewVariant: Bool,
+        mode: SculpturePromptMode,
+        currentMotif: String?,
         apiKey: String,
         projectId: String,
         model: String,
@@ -345,10 +369,30 @@ final class VertexModelerClient {
             """
         }
 
+        let taskLead: String
+        switch mode {
+        case .ambientScene:
+            let motifContext = currentMotif.map { "The creature is currently shaped like \"\($0)\"." } ?? ""
+            taskLead = """
+            You are the 3D silhouette sculptor for an ambient desktop glyph creature accompanying an author while they write.
+            The input below is either a short passage from their draft OR weighted keywords distilled from it (with sensory/repeated terms weighted higher).
+            \(motifContext)
+            Choose ONE concrete, memorable visual object, animal, plant, weather/scene element, or artifact that best symbolizes the mood or motif of this scene.
+            IMPORTANT: Return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true} if:
+            - the input is mostly conversational chatter/dialogue with no clear visual anchor,
+            - there is no strong concrete visual image yet, OR
+            - the mood clearly stays within the current motif ("\(currentMotif ?? "")") without a meaningful shift.
+            """
+        case .manualTest:
+            taskLead = """
+            You are the 3D silhouette sculptor for a poetic desktop glyph creature ("Design-Ah" minimalist dark sculpture covered in Japanese characters).
+            Analyze the user text below and extract ONE most distinctive, concrete visual object, animal, food, instrument, scene element, or landmark.
+            If the text is only conversational filler (e.g. "了解", "ありがとう", "おけ", "ok", "www", short greetings with no visual image), return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true}.
+            """
+        }
+
         let prompt = """
-        You are the 3D silhouette sculptor for a poetic desktop glyph creature ("Design-Ah" minimalist dark sculpture covered in Japanese characters).
-        Analyze the user text below and extract ONE most distinctive, concrete visual object, animal, food, instrument, scene element, or landmark.
-        If the text is only conversational filler (e.g. "了解", "ありがとう", "おけ", "ok", "www", short greetings with no visual image), return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true}.
+        \(taskLead)
 
         \(variantDirective)
 

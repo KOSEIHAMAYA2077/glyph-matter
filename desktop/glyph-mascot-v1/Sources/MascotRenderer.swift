@@ -185,6 +185,8 @@ final class MascotAtlas {
 final class MascotRenderer: NSObject, MTKViewDelegate {
     static let gridCols = 28
     static let gridRows = 18
+    static let ambientMorphDuration: Float = 25.0
+    static let manualMorphDuration: Float = 2.0
 
     let device: MTLDevice
     let queue: MTLCommandQueue
@@ -217,6 +219,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var displayed: [MetalGlyph] = []
     var previousShape: MetalShape
     var switchedAt = -100.0
+    var morphDuration: Float = 2.0
     var paused = false
     var hidden = false
     var style: MascotVisualStyle = .pureInkLight
@@ -425,7 +428,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         instanceBuffer = next
     }
 
-    func changeShape(_ shape: MetalShape) {
+    func changeShape(_ shape: MetalShape, morphDuration: Float = MascotRenderer.manualMorphDuration) {
         wakeUp()
         guard shape != matter.state.shape || isCustomMeshActive else { return }
         wasCustomMeshActive = isCustomMeshActive
@@ -434,12 +437,13 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         isCustomMeshActive = false
         previousShape = matter.state.shape
         switchedAt = matter.state.time
+        self.morphDuration = max(0.5, morphDuration)
         matter.state.shape = shape
         rebuildPartBuffer()
         if paused && !hidden { view?.draw() }
     }
 
-    func applyCustomModel(_ model: SculptedMeshModel) {
+    func applyCustomModel(_ model: SculptedMeshModel, morphDuration: Float = MascotRenderer.manualMorphDuration) {
         wakeUp()
         guard !model.vertices.isEmpty, !model.samples.isEmpty else { return }
         let nextVerts = model.vertices.withUnsafeBytes { bytes in
@@ -463,6 +467,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         isCustomMeshActive = true
         accentInk = model.accentInk
         switchedAt = matter.state.time
+        self.morphDuration = max(0.5, morphDuration)
         if paused && !hidden { view?.draw() }
     }
 
@@ -594,7 +599,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
             wordSeeds: word.a, wordTime1: word.b, wordTime2: word.c, wordTime3: word.d, wordTime4: word.e,
             previousWordSeeds: previousWord.a, previousWordTime1: previousWord.b, previousWordTime2: previousWord.c, previousWordTime3: previousWord.d, previousWordTime4: previousWord.e,
             styleParams: [Float(style.rawValue), outlineMode.shaderValue, Float(Self.gridCols), Float(Self.gridRows)],
-            accentColor: [acc.x, acc.y, acc.z, 1],
+            accentColor: [acc.x, acc.y, acc.z, morphDuration],
             juiceParams: [feedBoost, sleepFactor, touchGlow, flowPhase],
             meshFlags: [isCustomMeshActive ? 1 : 0, customSampleCount, wasCustomMeshActive ? 1 : 0, prevCustomSampleCount]
         )
@@ -785,7 +790,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     }
 
     /// Exports a 1080x1350 museum-style specimen card PNG featuring the live Metal render and today's eaten words.
-    func exportSpecimenCard(to url: URL, eatenToday: Int, visitedShapes: [MetalShape]) throws {
+    func exportSpecimenCard(to url: URL, eatenToday: Int, visitedShapes: [MetalShape], motifTrail: [String] = []) throws {
         let cardW = 1080
         let cardH = 1350
         let cs = CGColorSpaceCreateDeviceRGB()
@@ -873,24 +878,33 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
         let titleColor = lightPaper
             ? NSColor(calibratedRed: 0.08, green: 0.10, blue: 0.14, alpha: 1.0)
             : NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1.0)
-        drawText("\(currentMotifLabel)  —  \(currentMotifEnglish.uppercased())", CGPoint(x: 100, y: 222), 46, true, titleColor)
+        drawText("\(currentMotifLabel)  —  \(currentMotifEnglish.uppercased())", CGPoint(x: 100, y: 236), 44, true, titleColor)
 
         // Subtitle: Font + Style
         let subColor = lightPaper
             ? NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.44, alpha: 0.95)
             : NSColor(calibratedRed: CGFloat(acc.x), green: CGFloat(acc.y), blue: CGFloat(acc.z), alpha: 0.92)
-        drawText("\(style.label)  /  \(fontStyle.label)", CGPoint(x: 100, y: 178), 21, false, subColor)
+        drawText("\(style.label)  /  \(fontStyle.label)", CGPoint(x: 100, y: 194), 20, false, subColor)
+
+        // Session metamorphosis trail
+        let rawTrail = motifTrail.isEmpty ? visitedShapes.map(\.label) : motifTrail
+        let recentTrail = rawTrail.suffix(6)
+        let trailPrefix = rawTrail.count > 6 ? "… → " : ""
+        let trailBody = recentTrail.isEmpty ? currentMotifLabel : recentTrail.joined(separator: " → ")
+        let trailColor = lightPaper ? NSColor(white: 0.30, alpha: 0.92) : NSColor(white: 0.78, alpha: 0.92)
+        drawText("TRAIL: \(trailPrefix)\(trailBody)", CGPoint(x: 100, y: 152), 18, true, trailColor)
 
         // Corpus strip: recent non-seed characters digested today
         let corpusChars = displayed.filter { $0.id > 0 }.prefix(28).map(\.text).joined()
         let corpusText = corpusChars.isEmpty ? "（まだ言葉は食べていません）" : corpusChars
         let corpusColor = lightPaper ? NSColor(white: 0.26, alpha: 0.9) : NSColor(white: 0.82, alpha: 0.9)
-        drawText("CORPUS: \(corpusText)", CGPoint(x: 100, y: 132), 20, true, corpusColor)
+        drawText("CORPUS: \(corpusText)", CGPoint(x: 100, y: 114), 19, true, corpusColor)
 
         // Bottom KPI row
-        let statsText = "GATHERED: \(eatenToday) 文字   |   ACTIVE GLYPHS: \(displayed.count)   |   FORMS: \(visitedShapes.count)/\(MetalShape.allCases.count)"
+        let formsCount = max(visitedShapes.count, Set(motifTrail).count)
+        let statsText = "GATHERED: \(eatenToday) 文字   |   ACTIVE GLYPHS: \(displayed.count)   |   FORMS: \(formsCount)"
         let kpiColor = lightPaper ? NSColor(white: 0.40, alpha: 0.9) : NSColor(white: 0.62, alpha: 0.9)
-        drawText(statsText, CGPoint(x: 100, y: 80), 20, false, kpiColor)
+        drawText(statsText, CGPoint(x: 100, y: 68), 19, false, kpiColor)
 
         guard let cardImage = ctx.makeImage() else { throw MetalLabError.bufferFailure }
         try writePNG(cardImage, to: url)

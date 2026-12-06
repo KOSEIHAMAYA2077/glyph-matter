@@ -166,6 +166,30 @@ enum MascotTestRunner {
         }
         assertTrue(parsedVar.variant == "アイス" && parsedVar.displayTitle == "コーヒー（アイス）", "decoded variant field")
 
+        // 8. On-device privacy keyword distillation & scene writing buffer
+        let prose = "雨の駅で傘をさして待っていた。雨音が傘を叩き、改札の向こうに黒い猫がいた。"
+        let distilled = LocalKeywordDistiller.distill(prose)
+        assertTrue(!distilled.isLikelyDialogueOnly, "descriptive prose should not be flagged as dialogue-only")
+        let topWords = distilled.keywords.prefix(6).map(\.word)
+        assertTrue(topWords.contains("傘") && (topWords.contains("雨") || topWords.contains("雨音")), "repeated sensory nouns prioritized: \(topWords)")
+        assertTrue(!distilled.formattedPayload.contains("待っていた。雨音が"), "formatted keyword payload must not embed raw prose sentence verbatim")
+
+        let dialogueOnly = "「おはよう」\n「うん、元気？」\n「そうだね、じゃあまた」"
+        let distilledDialogue = LocalKeywordDistiller.distill(dialogueOnly)
+        assertTrue(distilledDialogue.isLikelyDialogueOnly, "conversational dialogue lines flagged to skip")
+
+        let buffer = SceneWritingBuffer()
+        assertTrue(buffer.append("短い一行だけ", now: 10.0) == nil, "short single append stays buffered")
+        let paragraph = "夜の改札を抜けると、白い息と遠い踏切の音だけが冷たい空気に残っていた。\n\n"
+        let flushedParagraph = buffer.append(paragraph, now: 12.0)
+        assertTrue(flushedParagraph != nil && flushedParagraph!.contains("改札"), "paragraph break after enough chars flushes scene")
+
+        let partial = "街灯の下で濡れたアスファルトが静かに光り続けている。"
+        assertTrue(buffer.append(partial, now: 20.0) == nil, "single paragraph without blank line waits")
+        assertTrue(buffer.checkIdleFlush(now: 22.0) == nil, "before idle timeout stays buffered")
+        let idleFlushed = buffer.checkIdleFlush(now: 26.0)
+        assertTrue(idleFlushed != nil && idleFlushed!.contains("街灯"), "past idle timeout flushes buffered scene")
+
         print("Mascot Swift unit tests passed!")
     }
 }
