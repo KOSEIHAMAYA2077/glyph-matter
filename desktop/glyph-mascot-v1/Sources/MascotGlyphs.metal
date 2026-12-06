@@ -572,13 +572,13 @@ vertex Raster glyphVertex(
         float depthAlpha = 0.48 + 0.52 * depthT;
         out.light = clamp(depthAlpha * gapFade * (1.0 + 0.16 * rimWeight) * mix(1.0, 0.65, u.juiceParams.y), 0.0, 1.0);
     } else if (u.styleParams.x < 1.5) {
-        // Crisp Chalk White on dark desktop; blooms slowly toward chromatic tint on touch
-        float3 chalk = float3(0.95, 0.96, 0.98);
+        // Crisp Chalk White on dark desktop; luminous and legible at all depth angles
+        float3 chalk = float3(0.98, 0.99, 1.0);
         float3 touched = mix(chalk, shiftCol, touchGlow * 0.85);
         float3 baseInk = mix(touched, g.ink.xyz, freshness * 0.55);
-        baseInk = mix(baseInk, float3(0.70, 0.78, 0.94), u.juiceParams.y * 0.45);
-        out.ink = mix(baseInk, float3(1.0), birthFlash * 0.45 + rimWeight * 0.20 * (1.0 - touchGlow * 0.6));
-        float depthAlpha = 0.45 + 0.55 * depthT;
+        baseInk = mix(baseInk, float3(0.75, 0.82, 0.96), u.juiceParams.y * 0.45);
+        out.ink = mix(baseInk, float3(1.0), birthFlash * 0.45 + rimWeight * 0.25 * (1.0 - touchGlow * 0.6));
+        float depthAlpha = 0.66 + 0.34 * depthT;
         out.light = clamp(depthAlpha * gapFade * mix(1.0, 0.68, u.juiceParams.y) * (1.0 + birthFlash * 0.3), 0.0, 1.0);
     } else {
         // Rich Accent Ink with gentle touch color wave

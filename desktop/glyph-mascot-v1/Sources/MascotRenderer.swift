@@ -194,7 +194,7 @@ final class MascotRenderer: NSObject, MTKViewDelegate {
     var switchedAt = -100.0
     var paused = false
     var hidden = false
-    var style: MascotVisualStyle = .pureInkDark
+    var style: MascotVisualStyle = .pureInkLight
     var showOutline: Bool = false
     var fontStyle: MascotFontStyle = .gothic
     var accentInk: MetalInk = .cyan

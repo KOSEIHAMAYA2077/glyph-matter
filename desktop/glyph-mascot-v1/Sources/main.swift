@@ -438,8 +438,15 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                 throw MetalLabError.missingShader
             }
             let matter = Self.seedInitialMatter()
+            let initialStyle: MascotVisualStyle
+            if UserDefaults.standard.object(forKey: "mascotVisualStyle") != nil {
+                initialStyle = MascotVisualStyle(rawValue: UserDefaults.standard.integer(forKey: "mascotVisualStyle")) ?? .pureInkLight
+            } else {
+                let isLight = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua
+                initialStyle = isLight ? .pureInkDark : .pureInkLight
+            }
             renderer = try MascotRenderer(view: canvas, matter: matter, shaderURL: shaderURL)
-            renderer.style = .pureInkDark
+            renderer.style = initialStyle
             renderer.showOutline = showOutline
             renderer.accentInk = .cyan
             renderer.glyphScaleMultiplier = glyphScale
@@ -986,6 +993,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     @objc private func selectStyle(_ sender: NSMenuItem) {
         guard let s = MascotVisualStyle(rawValue: sender.tag) else { return }
+        UserDefaults.standard.set(s.rawValue, forKey: "mascotVisualStyle")
         renderer.setStyle(s)
         soundEngine.playPoke()
         flashStatus(s.label)
