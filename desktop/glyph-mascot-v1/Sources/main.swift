@@ -950,19 +950,23 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         alert.addButton(withTitle: "保存して有効化")
         alert.addButton(withTitle: "キャンセル")
 
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 64))
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 360, height: 96))
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
 
-        let keyField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
-        keyField.placeholderString = vertexClient.isConfigured ? "（保存済み・変更する場合のみ入力）" : "APIキーを貼り付け…"
+        let keyField = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        keyField.placeholderString = vertexClient.isConfigured ? "APIキー（変更する場合のみ入力）" : "APIキーを貼り付け…"
+
+        let projectField = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        projectField.placeholderString = "GCP プロジェクトID（gemini-4-hydrogen 利用時に必須）"
+        projectField.stringValue = vertexClient.effectiveProjectId
 
         let modelRow = NSStackView()
         modelRow.orientation = .horizontal
         modelRow.spacing = 8
         let modelLabel = NSTextField(labelWithString: "モデル:")
-        let modelPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 220, height: 24), pullsDown: false)
+        let modelPopup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 240, height: 24), pullsDown: false)
         let choices = VertexModelerClient.supportedModels
         modelPopup.addItems(withTitles: choices)
         if let idx = choices.firstIndex(of: vertexClient.storedModel) {
@@ -972,6 +976,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         modelRow.addArrangedSubview(modelPopup)
 
         stack.addArrangedSubview(keyField)
+        stack.addArrangedSubview(projectField)
         stack.addArrangedSubview(modelRow)
         alert.accessoryView = stack
 
@@ -980,8 +985,9 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
         guard resp == .alertFirstButtonReturn else { return }
 
         let entered = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let enteredProj = projectField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let chosenModel = modelPopup.titleOfSelectedItem ?? VertexModelerClient.defaultModel
-        vertexClient.saveConfig(apiKey: entered.isEmpty ? nil : entered, model: chosenModel, enabled: true)
+        vertexClient.saveConfig(apiKey: entered.isEmpty ? nil : entered, projectId: enteredProj, model: chosenModel, enabled: true)
         if vertexClient.isConfigured {
             soundEngine.playTransform()
             flashStatus("Vertex AI 有効化 (\(chosenModel))")

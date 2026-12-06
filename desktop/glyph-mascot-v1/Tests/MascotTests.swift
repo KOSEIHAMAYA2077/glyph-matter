@@ -108,8 +108,18 @@ enum MascotTestRunner {
         }
         assertTrue(parsedSkip.skip == true, "skip flag decoded")
 
-        assertTrue(VertexModelerClient.defaultModel == "gemini-3.8-flash", "default model is live-verified gemini-3.8-flash")
-        assertTrue(VertexModelerClient.supportedModels.contains("gemini-3.8-flash"), "3.8-flash in supportedModels")
+        assertTrue(VertexModelerClient.defaultModel == "gemini-4-hydrogen", "default model is gemini-4-hydrogen")
+        assertTrue(VertexModelerClient.supportedModels.contains("gemini-4-hydrogen"), "hydrogen in supportedModels")
+        assertTrue(
+            VertexModelerClient.buildEndpointURL(model: "gemini-4-hydrogen", projectId: "sample-proj")?.absoluteString
+                == "https://aiplatform.googleapis.com/v1/projects/sample-proj/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+            "global project endpoint URL built cleanly for hydrogen"
+        )
+        assertTrue(
+            VertexModelerClient.buildEndpointURL(model: "gemini-3.8-flash", projectId: "")?.absoluteString
+                == "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.8-flash:generateContent",
+            "fallback express URL without projectId"
+        )
 
         let thoughtResponse = #"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking about coordinates..."},{"text":"{\"motif\":\"塔\",\"englishName\":\"tower\",\"accentInk\":\"cyan\",\"skip\":false,\"primitives\":[{\"kind\":\"cone\",\"pos\":[0,0,0],\"size\":[0.5,0.9,0.05]}]}"}]}}]}"#
         guard let extracted = try? VertexModelerClient.extractCandidateText(from: Data(thoughtResponse.utf8)),

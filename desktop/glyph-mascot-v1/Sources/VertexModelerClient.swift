@@ -2,6 +2,7 @@ import Foundation
 
 struct VertexConfig: Codable {
     var apiKey: String
+    var projectId: String?
     var model: String
     var enabled: Bool
 }
@@ -32,8 +33,9 @@ enum VertexModelerError: Error, LocalizedError {
 }
 
 final class VertexModelerClient {
-    static let defaultModel = "gemini-3.8-flash"
+    static let defaultModel = "gemini-4-hydrogen"
     static let supportedModels = [
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash",
         "gemini-3.5-flash-lite",
@@ -83,6 +85,13 @@ final class VertexModelerClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    var effectiveProjectId: String {
+        let stored = (config.projectId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !stored.isEmpty { return stored }
+        return (ProcessInfo.processInfo.environment["VERTEX_PROJECT_ID"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var effectiveModel: String {
         if let envModel = ProcessInfo.processInfo.environment["VERTEX_MODEL"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -90,8 +99,11 @@ final class VertexModelerClient {
             return envModel
         }
         let m = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
-        if m.isEmpty || m.hasPrefix("gemini-2.5") || m.hasPrefix("gemini-4-hydrogen") {
-            return Self.defaultModel
+        if m.isEmpty || m.hasPrefix("gemini-2.5") {
+            return effectiveProjectId.isEmpty ? "gemini-3.8-flash" : Self.defaultModel
+        }
+        if m.hasPrefix("gemini-4") && effectiveProjectId.isEmpty {
+            return "gemini-3.8-flash"
         }
         return m
     }
@@ -132,9 +144,13 @@ final class VertexModelerClient {
         }
     }
 
-    func saveConfig(apiKey: String?, model: String, enabled: Bool) {
+    func saveConfig(apiKey: String?, projectId: String? = nil, model: String, enabled: Bool) {
         if let apiKey {
             config.apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let projectId {
+            let trimmedProj = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+            config.projectId = trimmedProj.isEmpty ? nil : trimmedProj
         }
         config.model = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? Self.defaultModel : model
         config.enabled = enabled
@@ -156,14 +172,15 @@ final class VertexModelerClient {
         if let data = try? Data(contentsOf: configURL),
            var decoded = try? JSONDecoder().decode(VertexConfig.self, from: data) {
             let trimmed = decoded.model.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("gemini-2.5") || trimmed.hasPrefix("gemini-4-hydrogen") || trimmed.isEmpty {
+            if trimmed.hasPrefix("gemini-2.5") || trimmed.isEmpty {
                 decoded.model = defaultModel
                 return (decoded, true)
             }
             return (decoded, false)
         }
         let envKey = ProcessInfo.processInfo.environment["VERTEX_API_KEY"] ?? ""
-        return (VertexConfig(apiKey: "", model: defaultModel, enabled: !envKey.isEmpty), false)
+        let envProject = ProcessInfo.processInfo.environment["VERTEX_PROJECT_ID"] ?? ""
+        return (VertexConfig(apiKey: "", projectId: envProject.isEmpty ? nil : envProject, model: defaultModel, enabled: !envKey.isEmpty), false)
     }
 
     private static func loadLibrary() -> [SavedSculptureEntry] {
@@ -277,6 +294,7 @@ final class VertexModelerClient {
             entry.variant.isEmpty ? entry.motif : "\(entry.motif)（\(entry.variant)）"
         }
         let model = effectiveModel
+        let projectId = effectiveProjectId
         queue.async { [weak self] in
             self?.performRemoteRequest(
                 text: trimmed,
@@ -284,10 +302,19 @@ final class VertexModelerClient {
                 existingVariants: existingVariantsList,
                 forceNewVariant: forceNewVariant,
                 apiKey: apiKey,
+                projectId: projectId,
                 model: model,
                 completion: completion
             )
         }
+    }
+
+    static func buildEndpointURL(model: String, projectId: String) -> URL? {
+        let cleanProject = projectId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanProject.isEmpty {
+            return URL(string: "https://aiplatform.googleapis.com/v1/projects/\(cleanProject)/locations/global/publishers/google/models/\(model):generateContent")
+        }
+        return URL(string: "https://aiplatform.googleapis.com/v1/publishers/google/models/\(model):generateContent")
     }
 
     private func performRemoteRequest(
@@ -296,10 +323,11 @@ final class VertexModelerClient {
         existingVariants: [String],
         forceNewVariant: Bool,
         apiKey: String,
+        projectId: String,
         model: String,
         completion: @escaping (Result<SDFBlueprint?, Error>) -> Void
     ) {
-        guard let url = URL(string: "https://aiplatform.googleapis.com/v1/publishers/google/models/\(model):generateContent") else {
+        guard let url = Self.buildEndpointURL(model: model, projectId: projectId) else {
             completion(.failure(VertexModelerError.invalidResponse))
             return
         }
