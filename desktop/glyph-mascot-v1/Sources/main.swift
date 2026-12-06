@@ -988,6 +988,11 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func distillAmbientScene(_ sceneText: String) {
         lastSculptPromptText = sceneText
+        AmbientDiagnosticLogger.log(event: "scene_flushed", fields: [
+            "charCount": sceneText.count,
+            "currentMotif": renderer.currentMotifLabel,
+            "privacyKeywordsOnly": privacyKeywordsOnly
+        ])
         if vertexClient.isEnabled && vertexClient.isConfigured {
             vertexClient.requestBlueprint(
                 for: sceneText,

@@ -18,6 +18,7 @@ struct SDFBlueprint: Codable, Equatable {
     var accentInk: String?
     var primitives: [SDFPrimitive]
     var skip: Bool?
+    var skipReason: String? = nil
 
     var displayTitle: String {
         let v = (variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

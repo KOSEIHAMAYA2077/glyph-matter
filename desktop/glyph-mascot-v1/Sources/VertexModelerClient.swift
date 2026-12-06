@@ -262,6 +262,11 @@ final class VertexModelerClient {
         if mode == .ambientScene && privacyKeywordsOnly {
             let distilled = LocalKeywordDistiller.distill(trimmed)
             if distilled.keywords.isEmpty || distilled.isLikelyDialogueOnly {
+                AmbientDiagnosticLogger.log(event: "local_skip", fields: [
+                    "reason": distilled.isLikelyDialogueOnly ? "dialogue_only" : "empty_keywords",
+                    "currentMotif": currentMotif ?? "",
+                    "keywords": distilled.formattedPayload
+                ])
                 completion(.success(nil))
                 return
             }
@@ -275,10 +280,20 @@ final class VertexModelerClient {
 
         if !forceNewVariant {
             if skipKeys.contains(key) {
+                AmbientDiagnosticLogger.log(event: "local_skip", fields: [
+                    "reason": "cached_skip",
+                    "currentMotif": currentMotif ?? "",
+                    "keywords": privacyKeywordsOnly ? effectiveInputText : ""
+                ])
                 completion(.success(nil))
                 return
             }
             if let exactHit = library.first(where: { $0.sourceKey == key }) {
+                AmbientDiagnosticLogger.log(event: "ai_cache_hit", fields: [
+                    "motif": exactHit.blueprint.motif,
+                    "variant": exactHit.variant,
+                    "currentMotif": currentMotif ?? ""
+                ])
                 completion(.success(exactHit.blueprint))
                 return
             }
@@ -298,6 +313,11 @@ final class VertexModelerClient {
 
         let now = ProcessInfo.processInfo.systemUptime
         if !bypassCooldown && !forceNewVariant && (now - lastRemoteRequestAt) < autoCooldownSeconds {
+            AmbientDiagnosticLogger.log(event: "local_skip", fields: [
+                "reason": "cooldown",
+                "relatedCount": related.count,
+                "currentMotif": currentMotif ?? ""
+            ])
             if !related.isEmpty {
                 let pick = related[passiveCycleCursor % related.count]
                 passiveCycleCursor += 1
@@ -315,6 +335,19 @@ final class VertexModelerClient {
         }
         let model = effectiveModel
         let projectId = effectiveProjectId
+
+        var reqFields: [String: Any] = [
+            "model": model,
+            "mode": mode == .ambientScene ? "ambient" : "manual",
+            "privacyKeywordsOnly": privacyKeywordsOnly,
+            "currentMotif": currentMotif ?? ""
+        ]
+        if privacyKeywordsOnly {
+            reqFields["keywords"] = effectiveInputText
+        } else {
+            reqFields["charCount"] = effectiveInputText.count
+        }
+        AmbientDiagnosticLogger.log(event: "ai_request", fields: reqFields)
         queue.async { [weak self] in
             self?.performRemoteRequest(
                 text: effectiveInputText,
@@ -397,6 +430,11 @@ final class VertexModelerClient {
         \(variantDirective)
 
         Design a bold, instantly recognizable 3D SDF sculpture centered near [0, 0, 0] inside [-1.0, 1.0]^3 using 5 to 15 primitives.
+        Silhouette readability guidelines:
+        - Prioritize unmistakable iconic physical anatomy over disembodied effects: do NOT model light beams, wind, or steam as thick horizontal arms sticking out of a tower/body (which makes landmarks look like people or scarecrows).
+        - For architectural landmarks like a lighthouse ("灯台"), emphasize the tapered cylindrical/conical tower shaft, gallery balcony ring, glass lantern room, and domed/conical roof cap (omit wide light beams or keep them razor-thin).
+        - For animals and everyday objects, exaggerate distinctive silhouette hooks (ears, tail, curved umbrella J-handle, mug handle, spout, brim, wings) so the outline reads instantly at small desktop scale.
+
         Available primitive kinds and exact `size` semantics:
         - "sphere": [radius]
         - "ellipsoid": [rx, ry, rz]
@@ -421,6 +459,7 @@ final class VertexModelerClient {
           "englishName": "snake_case_english_name",
           "accentInk": "cyan" | "yellow" | "pink" | "red" | "green" | "blue" | "purple" | "white",
           "skip": false,
+          "skipReason": "skip=trueの時の短い理由（例: 会話のみ / 現在のモチーフと変化なし / 具象物なし）。skip=falseなら空文字",
           "primitives": [ ... ]
         }
 
@@ -460,18 +499,34 @@ final class VertexModelerClient {
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = httpBody
 
+        let startedAt = ProcessInfo.processInfo.systemUptime
         URLSession.shared.dataTask(with: req) { [weak self] data, response, err in
+            let latencyMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
             if let err {
+                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                    "error": err.localizedDescription,
+                    "latencyMs": latencyMs
+                ])
                 completion(.failure(err))
                 return
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard let data else {
+                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                    "error": "missing_data",
+                    "status": status,
+                    "latencyMs": latencyMs
+                ])
                 completion(.failure(VertexModelerError.invalidResponse))
                 return
             }
             guard (200..<300).contains(status) else {
                 let msg = String(data: data, encoding: .utf8) ?? ""
+                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                    "status": status,
+                    "error": String(msg.prefix(240)),
+                    "latencyMs": latencyMs
+                ])
                 completion(.failure(VertexModelerError.httpError(status, String(msg.prefix(240)))))
                 return
             }
@@ -480,19 +535,30 @@ final class VertexModelerClient {
                 var bp = try Self.parseBlueprintJSON(rawText)
                 if bp.skip == true {
                     self?.skipKeys.insert(cacheKey)
+                    AmbientDiagnosticLogger.log(event: "ai_skip", fields: [
+                        "skipReason": bp.skipReason ?? "",
+                        "currentMotif": currentMotif ?? "",
+                        "latencyMs": latencyMs
+                    ])
                     completion(.success(nil))
                     return
                 }
                 guard !bp.primitives.isEmpty else {
+                    AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                        "error": "empty_blueprint",
+                        "latencyMs": latencyMs
+                    ])
                     completion(.failure(VertexModelerError.emptyBlueprint))
                     return
                 }
+                var loggedVariant = (bp.variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if let self {
                     let sameMotifCount = self.library.filter { $0.motif == bp.motif }.count
-                    var resolvedVariant = (bp.variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var resolvedVariant = loggedVariant
                     if resolvedVariant.isEmpty && sameMotifCount > 0 {
                         resolvedVariant = "案\(sameMotifCount + 1)"
                     }
+                    loggedVariant = resolvedVariant
                     bp.variant = resolvedVariant.isEmpty ? nil : resolvedVariant
                     let entry = SavedSculptureEntry(
                         id: UUID().uuidString,
@@ -505,8 +571,18 @@ final class VertexModelerClient {
                     self.library.append(entry)
                     self.saveLibrary()
                 }
+                AmbientDiagnosticLogger.log(event: "ai_sculpted", fields: [
+                    "motif": bp.motif,
+                    "variant": loggedVariant,
+                    "primitives": bp.primitives.count,
+                    "latencyMs": latencyMs
+                ])
                 completion(.success(bp))
             } catch {
+                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                    "error": error.localizedDescription,
+                    "latencyMs": latencyMs
+                ])
                 completion(.failure(error))
             }
         }.resume()

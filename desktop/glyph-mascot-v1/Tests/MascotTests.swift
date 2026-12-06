@@ -190,6 +190,34 @@ enum MascotTestRunner {
         let idleFlushed = buffer.checkIdleFlush(now: 26.0)
         assertTrue(idleFlushed != nil && idleFlushed!.contains("街灯"), "past idle timeout flushes buffered scene")
 
+        // 9. Compound Kanji merging, chapter/numeral/speaker noise filtering, scene-break isolation, and skipReason decoding
+        let chapterSample = "第一章 雨の駅\n信号機の赤い光と自販機の缶コーヒー、傘。"
+        let chapterWords = LocalKeywordDistiller.distill(chapterSample).keywords.map(\.word)
+        assertTrue(chapterWords.contains("信号機") && chapterWords.contains("自販機"), "adjacent Kanji nouns merged cleanly: \(chapterWords)")
+        assertTrue(!chapterWords.contains("機") && !chapterWords.contains("第") && !chapterWords.contains("章") && !chapterWords.contains("一") && !chapterWords.contains("第一章"), "structural chapter/numeral/fragment noise filtered: \(chapterWords)")
+
+        let speakerSample = "湊は「すごいね」と言った。灯台と波頭と霧笛。"
+        let speakerKeywords = LocalKeywordDistiller.distill(speakerSample).keywords
+        let speakerWords = speakerKeywords.map(\.word)
+        if let minatoIdx = speakerWords.firstIndex(of: "湊"),
+           let lighthouseIdx = speakerWords.firstIndex(of: "灯台") {
+            assertTrue(lighthouseIdx < minatoIdx, "concrete motif灯台 outranks damped speaker 湊: \(speakerWords)")
+        }
+        assertTrue(speakerWords.contains("灯台") && speakerWords.contains("波頭") && speakerWords.contains("霧笛"), "lighthouse scene nouns preserved: \(speakerWords)")
+
+        let isolatedBuf = SceneWritingBuffer()
+        let ch1 = isolatedBuf.append("雨の駅で赤い傘をさして待っていた。冷たい雨がホームの端まで降り続いていた。\n\n", now: 100.0)
+        assertTrue(ch1 != nil && ch1!.contains("傘"), "chapter 1 flushes cleanly")
+        let ch2 = isolatedBuf.append("## 第二章 岬\n\n夜の灯台が暗い波頭を照らし、遠い沖から霧笛が静かに鳴り響いていた。\n\n", now: 110.0)
+        assertTrue(ch2 != nil && ch2!.contains("灯台") && !ch2!.contains("雨の駅") && !ch2!.contains("傘"), "chapter 2 has no carryover from chapter 1: \(ch2 ?? "")")
+
+        let skipReasonJSON = #"{"motif":"","englishName":"none","variant":"","primitives":[],"skip":true,"skipReason":"現在のモチーフと変化なし"}"#
+        guard let decodedSkipReason = try? VertexModelerClient.parseBlueprintJSON(skipReasonJSON) else {
+            assertTrue(false, "should decode skipReason JSON")
+            return
+        }
+        assertTrue(decodedSkipReason.skip == true && decodedSkipReason.skipReason == "現在のモチーフと変化なし", "skipReason decoded cleanly")
+
         print("Mascot Swift unit tests passed!")
     }
 }

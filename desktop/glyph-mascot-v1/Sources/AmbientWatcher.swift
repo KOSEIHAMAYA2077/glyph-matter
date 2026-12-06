@@ -221,7 +221,11 @@ enum LocalKeywordDistiller {
         "よう", "そう", "ため", "ところ", "自分", "気", "感じ", "思う", "言う",
         "する", "ある", "いる", "なる", "できる", "ない", "られる", "しまう",
         "くる", "いく", "見る", "聞く", "知る", "持つ", "出る", "入る", "行く",
-        "来る", "話す", "うん", "そう", "じゃあ", "また"
+        "来る", "話す", "うん", "じゃあ", "また",
+        "第", "章", "節", "話", "部", "幕",
+        "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "百", "千", "万",
+        "数", "回", "度", "個", "頃", "先", "側", "間", "奥", "端", "辺り", "辺",
+        "向こう", "気配", "様子"
     ]
 
     private static let sensoryAnchors: Set<String> = [
@@ -229,8 +233,14 @@ enum LocalKeywordDistiller {
         "火", "炎", "煙", "湯気", "匂い", "香り", "音", "声", "冷たい", "暖かい", "濡れた",
         "赤い", "青い", "白い", "黒い", "静か", "透明", "猫", "鳥", "魚", "花", "木", "森",
         "駅", "窓", "傘", "時計", "コーヒー", "珈琲", "紅茶", "本", "手紙", "鍵", "鏡",
-        "階段", "橋", "船", "電車", "塔"
+        "階段", "橋", "船", "電車", "塔",
+        "犬", "鹿", "鯨", "蝶", "蛇", "剣", "刀", "壺", "器", "箱", "雲", "波",
+        "山", "川", "島", "岬", "鐘", "扉", "靴", "杯", "皿", "瓶", "杖", "羽",
+        "翼", "涙", "灯", "灯台", "波頭", "霧笛", "信号機", "自販機"
     ]
+
+    private static let chapterTokenRegex = try? NSRegularExpression(pattern: "^第[一二三四五六七八九十百0-9０-９]+[章節話部幕]$")
+    private static let numeralOnlyRegex = try? NSRegularExpression(pattern: "^[一二三四五六七八九十百千万0-9０-９]+$")
 
     static func distill(_ text: String, maxKeywords: Int = 16) -> DistilledKeywords {
         let nonEmptyLines = text
@@ -262,24 +272,64 @@ enum LocalKeywordDistiller {
         func isASCIIAlpha(_ s: UnicodeScalar) -> Bool {
             (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value)
         }
+        func isPureKanji(_ s: String) -> Bool {
+            let scalars = Array(s.unicodeScalars)
+            return !scalars.isEmpty && scalars.allSatisfy { isKanji($0) }
+        }
         func isSingleHiragana(_ s: String) -> Bool {
             let scalars = Array(s.unicodeScalars)
             return scalars.count == 1 && isHiragana(scalars[0])
         }
+        func isNoiseToken(_ s: String) -> Bool {
+            if stopwords.contains(s) || isSingleHiragana(s) || s.hasSuffix("っ") {
+                return true
+            }
+            let fullRange = NSRange(location: 0, length: (s as NSString).length)
+            if let chapterTokenRegex, chapterTokenRegex.firstMatch(in: s, range: fullRange) != nil {
+                return true
+            }
+            if let numeralOnlyRegex, numeralOnlyRegex.firstMatch(in: s, range: fullRange) != nil {
+                return true
+            }
+            return false
+        }
 
         func addScore(_ word: String, _ delta: Double) {
             let clean = word.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !clean.isEmpty, !stopwords.contains(clean), !isSingleHiragana(clean) else { return }
+            guard !clean.isEmpty, !isNoiseToken(clean) else { return }
             scores[clean, default: 0] += delta
         }
 
+        var rawTokens: [(token: String, range: Range<String.Index>)] = []
         let tokenizer = NLTokenizer(unit: .word)
         tokenizer.string = text
         tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { tokenRange, _ in
             let token = String(text[tokenRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !token.isEmpty, !stopwords.contains(token), !isSingleHiragana(token), !token.hasSuffix("っ") else {
-                return true
+            if !token.isEmpty {
+                rawTokens.append((token, tokenRange))
             }
+            return true
+        }
+
+        var mergedTokens: [(token: String, range: Range<String.Index>)] = []
+        for entry in rawTokens {
+            if let last = mergedTokens.last,
+               isPureKanji(last.token),
+               isPureKanji(entry.token),
+               last.range.upperBound == entry.range.lowerBound {
+                mergedTokens[mergedTokens.count - 1] = (last.token + entry.token, last.range.lowerBound..<entry.range.upperBound)
+            } else {
+                mergedTokens.append(entry)
+            }
+        }
+
+        let speakerOrHonorificPrefixes = [
+            "さん", "くん", "ちゃん", "様", "氏",
+            "は「", "が「", "「", "は『", "が『", "『"
+        ]
+
+        for (token, range) in mergedTokens {
+            guard !isNoiseToken(token) else { continue }
             let scalars = Array(token.unicodeScalars)
             let hasKanjiOrKatakana = scalars.contains { isKanji($0) || isKatakana($0) }
             let allKanjiOrKatakana = !scalars.isEmpty && scalars.allSatisfy { isKanji($0) || isKatakana($0) || $0.value == 0x30FC }
@@ -288,7 +338,7 @@ enum LocalKeywordDistiller {
 
             let baseScore: Double
             if allKanjiOrKatakana {
-                baseScore = 2.0
+                baseScore = (token.count >= 2 || sensoryAnchors.contains(token)) ? 2.0 : 0.7
             } else if hasKanjiOrKatakana && token.hasSuffix("い") {
                 baseScore = 1.2
             } else if hasKanjiOrKatakana {
@@ -304,9 +354,10 @@ enum LocalKeywordDistiller {
 
             if baseScore > 0 {
                 let anchorBonus = sensoryAnchors.contains(token) ? 1.4 : 0.0
-                addScore(token, baseScore + anchorBonus)
+                let trailing = String(text[range.upperBound...])
+                let speakerMultiplier = speakerOrHonorificPrefixes.contains(where: trailing.hasPrefix) ? 0.25 : 1.0
+                addScore(token, (baseScore + anchorBonus) * speakerMultiplier)
             }
-            return true
         }
 
         let sorted = scores
@@ -328,22 +379,76 @@ final class SceneWritingBuffer {
     var maxPendingChars: Int = 180
 
     private var pendingText: String = ""
-    private var recentContext: String = ""
     private var lastAppendTime: TimeInterval = 0
+
+    private static let chapterLineRegex = try? NSRegularExpression(pattern: "^第[一二三四五六七八九十百0-9０-９]+[章節話部幕]")
 
     var pendingNonWhitespaceCount: Int {
         pendingText.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
     }
 
+    private static func isHeadingOrDividerLine(_ trimmedLine: String) -> Bool {
+        if trimmedLine.hasPrefix("# ") || trimmedLine.hasPrefix("## ") || trimmedLine.hasPrefix("### ") {
+            return true
+        }
+        if trimmedLine.hasPrefix("プロローグ") || trimmedLine.hasPrefix("エピローグ") {
+            return true
+        }
+        if trimmedLine == "---" || trimmedLine == "***" || trimmedLine == "＊＊＊" || trimmedLine == "◇◇◇" {
+            return true
+        }
+        if let chapterLineRegex {
+            let range = NSRange(location: 0, length: (trimmedLine as NSString).length)
+            if chapterLineRegex.firstMatch(in: trimmedLine, range: range) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func containsSceneBreak(_ text: String) -> Bool {
+        if text.contains("\n\n\n") || text.contains("\r\n\r\n\r\n") {
+            return true
+        }
+        return text.components(separatedBy: .newlines).contains {
+            isHeadingOrDividerLine($0.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    private static func sliceFromLastSceneBreak(_ text: String) -> String {
+        var cutIndex = text.startIndex
+        if let r = text.range(of: "\n\n\n", options: .backwards) {
+            cutIndex = max(cutIndex, r.upperBound)
+        }
+        if let r = text.range(of: "\r\n\r\n\r\n", options: .backwards) {
+            cutIndex = max(cutIndex, r.upperBound)
+        }
+        var lineStart = text.startIndex
+        while lineStart < text.endIndex {
+            let lineEnd = text[lineStart...].firstIndex(of: "\n") ?? text.endIndex
+            let trimmed = String(text[lineStart..<lineEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if isHeadingOrDividerLine(trimmed) {
+                cutIndex = max(cutIndex, lineStart)
+            }
+            if lineEnd == text.endIndex { break }
+            lineStart = text.index(after: lineEnd)
+        }
+        return String(text[cutIndex...])
+    }
+
     func append(_ delta: String, now: TimeInterval) -> String? {
-        let hadTrailingNewline = pendingText.hasSuffix("\n") || pendingText.hasSuffix("\r\n")
-        pendingText += delta
+        if Self.containsSceneBreak(delta) {
+            pendingText = Self.sliceFromLastSceneBreak(delta)
+        } else {
+            let hadTrailingNewline = pendingText.hasSuffix("\n") || pendingText.hasSuffix("\r\n")
+            pendingText += delta
+            if delta.hasPrefix("\n\n") && hadTrailingNewline {
+                pendingText = delta
+            }
+        }
         lastAppendTime = now
 
-        let hasParagraphBreak = delta.contains("\n\n")
-            || delta.contains("\r\n\r\n")
-            || (hadTrailingNewline && delta.hasPrefix("\n"))
-
+        let hasParagraphBreak = pendingText.contains("\n\n") || pendingText.contains("\r\n\r\n")
         if hasParagraphBreak && pendingNonWhitespaceCount >= minParagraphChars {
             return flush()
         }
@@ -364,16 +469,55 @@ final class SceneWritingBuffer {
     private func flush() -> String {
         let trimmed = pendingText.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingText = ""
-        guard !trimmed.isEmpty else { return recentContext }
-        let combined = recentContext.isEmpty ? trimmed : "\(recentContext)\n\(trimmed)"
-        let scene = String(combined.suffix(650))
-        recentContext = String(scene.suffix(400))
-        return scene
+        return String(trimmed.suffix(650))
     }
 
     func reset() {
         pendingText = ""
-        recentContext = ""
         lastAppendTime = 0
+    }
+}
+
+enum AmbientDiagnosticLogger {
+    private static let queue = DispatchQueue(label: "org.glyphmatter.mascot.diaglog", qos: .utility)
+    private static let maxBytes: UInt64 = 512 * 1024
+
+    private static var logURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base
+            .appendingPathComponent("org.glyphmatter.mascot.v1", isDirectory: true)
+            .appendingPathComponent("ambient-log.jsonl")
+    }
+
+    static func log(event: String, fields: [String: Any] = [:]) {
+        let iso = ISO8601DateFormatter().string(from: Date())
+        var payload = fields
+        payload["ts"] = iso
+        payload["event"] = event
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+              var line = String(data: data, encoding: .utf8) else {
+            return
+        }
+        line.append("\n")
+        queue.async {
+            let fm = FileManager.default
+            let url = logURL
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let attrs = try? fm.attributesOfItem(atPath: url.path),
+               let size = (attrs[.size] as? NSNumber)?.uint64Value,
+               size > maxBytes {
+                try? fm.removeItem(at: url)
+            }
+            if !fm.fileExists(atPath: url.path) {
+                try? line.data(using: .utf8)?.write(to: url, options: .atomic)
+            } else if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                if let bytes = line.data(using: .utf8) {
+                    try? handle.write(contentsOf: bytes)
+                }
+            }
+        }
     }
 }
