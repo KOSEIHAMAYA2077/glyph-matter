@@ -271,6 +271,48 @@ enum MascotTestRunner {
         let meta = VertexModelerClient.extractResponseMeta(from: Data(maxTokensPayload.utf8))
         assertTrue(meta.finishReason == "MAX_TOKENS" && meta.thoughtTokens == 989 && meta.outputTokens == 1059, "extracts MAX_TOKENS and token counts cleanly")
 
+        // 13. Ambient 120s timeout & strict single-flight in-flight serialization
+        assertTrue(VertexModelerClient.requestTimeout(for: .ambientScene) == 120.0, "ambient scene uses 120s timeout")
+        assertTrue(VertexModelerClient.requestTimeout(for: .manualTest) == 60.0, "manual test uses 60s timeout")
+
+        let inflightQueue = AmbientSceneCooldownQueue()
+        inflightQueue.enqueue("丘の上の自転車と風車")
+        assertTrue(inflightQueue.dequeueIfReady(cooldownRemaining: 0.0, isInFlight: true) == nil, "deferred scene must wait while request 1 is in flight")
+        let dequeuedAfterDone = inflightQueue.dequeueIfReady(cooldownRemaining: 0.0, isInFlight: false)
+        assertTrue(dequeuedAfterDone == "丘の上の自転車と風車", "deferred scene dequeues cleanly once in-flight clears")
+
+        // 14. Full 3D optimization pack: compact SDF tuple JSON, 2-stage fast gate, hedged fallback, & parallel mesher timing
+        let compactJSON = #"{"m":"自転車","v":"レトロ","e":"bicycle","c":"cyan","s":false,"r":"","p":[["to","u",0.04,0.55,-0.35,0,90,0,0,0.34,0.05,0,1],["ca","su",0.05,0,0.05,0,0,0,28,0.04,0.55,0,0]]}"#
+        guard let compactBP = try? VertexModelerClient.parseBlueprintJSON(compactJSON) else {
+            assertTrue(false, "should parse compact SDF tuple JSON")
+            return
+        }
+        assertTrue(compactBP.motif == "自転車" && compactBP.variant == "レトロ", "compact JSON motif & variant decoded")
+        assertTrue(compactBP.primitives.count == 2 && compactBP.primitives[0].kind == "torus" && compactBP.primitives[0].mirrorX == true, "compact tuple 0 mapped to torus mirrorX=true")
+        assertTrue(compactBP.primitives[1].kind == "capsule" && compactBP.primitives[1].op == "smoothUnion", "compact tuple 1 mapped to capsule smoothUnion")
+        assertTrue(ProceduralSDFModeler.buildModel(from: compactBP) != nil, "compact JSON blueprint meshes cleanly")
+
+        let gateSkipJSON = #"{"s":true,"r":"現在のモチーフが章の主題に適合"}"#
+        guard let gateSkip = try? VertexModelerClient.parseFastGateJSON(gateSkipJSON) else {
+            assertTrue(false, "should decode fast gate skip JSON")
+            return
+        }
+        assertTrue(gateSkip.skip && gateSkip.skipReason == "現在のモチーフが章の主題に適合", "fast gate skip decoded")
+
+        let gateMorphJSON = #"{"s":false,"m":"自転車","v":"レトロ","c":"cyan"}"#
+        guard let gateMorph = try? VertexModelerClient.parseFastGateJSON(gateMorphJSON) else {
+            assertTrue(false, "should decode fast gate morph JSON")
+            return
+        }
+        assertTrue(!gateMorph.skip && gateMorph.motif == "自転車" && gateMorph.variant == "レトロ", "fast gate morph decoded")
+        assertTrue(VertexModelerClient.fallbackFastModel(for: "gemini-4-hydrogen") == "gemini-3.8-flash", "hydrogen hedges to gemini-3.8-flash")
+        assertTrue(VertexModelerClient.fallbackFastModel(for: "gemini-3.8-flash") == nil, "fast model does not self-hedge")
+
+        let meshStart = ProcessInfo.processInfo.systemUptime
+        let _ = ProceduralSDFModeler.buildModel(from: ProceduralSDFModeler.builtinBlueprints[0])
+        let meshMs = (ProcessInfo.processInfo.systemUptime - meshStart) * 1000.0
+        print(String(format: "Parallel compiled SDF build benchmark (coffee_cup): %.1f ms", meshMs))
+
         print("Mascot Swift unit tests passed!")
     }
 }

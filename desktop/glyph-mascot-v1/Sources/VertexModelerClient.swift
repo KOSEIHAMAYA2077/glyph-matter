@@ -40,8 +40,19 @@ enum SculpturePromptMode {
     case manualTest
 }
 
+struct FastGateDecision: Equatable {
+    let skip: Bool
+    let skipReason: String
+    let motif: String
+    let variant: String
+    let accentInk: String
+}
+
 final class VertexModelerClient {
     static let defaultModel = "gemini-4-hydrogen"
+    static let fastFallbackModel = "gemini-3.8-flash"
+    static let ambientHedgeDelaySeconds: TimeInterval = 22.0
+    static let manualHedgeDelaySeconds: TimeInterval = 18.0
     static let supportedModels = [
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
@@ -49,6 +60,17 @@ final class VertexModelerClient {
         "gemini-3.5-flash-lite",
         "gemini-3-flash-preview",
     ]
+
+    static func fallbackFastModel(for primaryModel: String) -> String? {
+        primaryModel.hasPrefix("gemini-4") ? fastFallbackModel : nil
+    }
+
+    static func requestTimeout(for mode: SculpturePromptMode) -> TimeInterval {
+        switch mode {
+        case .ambientScene: return 120.0
+        case .manualTest: return 60.0
+        }
+    }
 
     var autoCooldownSeconds: TimeInterval = 15.0
     var maxAutoVariantsPerMotif: Int = 6
@@ -59,6 +81,12 @@ final class VertexModelerClient {
     private var lastRemoteRequestAt: TimeInterval = -1000
     private var passiveCycleCursor: Int = 0
     private let queue = DispatchQueue(label: "org.glyphmatter.mascot.vertex", qos: .userInitiated)
+    private let urlSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 130.0
+        cfg.timeoutIntervalForResource = 150.0
+        return URLSession(configuration: cfg)
+    }()
 
     private static var supportDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -355,17 +383,96 @@ final class VertexModelerClient {
             reqFields["charCount"] = effectiveInputText.count
         }
         AmbientDiagnosticLogger.log(event: "ai_request", fields: reqFields)
+
+        if mode == .ambientScene && !forceNewVariant {
+            performAmbientFastGate(
+                text: effectiveInputText,
+                cacheKey: key,
+                currentMotif: currentMotif,
+                apiKey: apiKey,
+                projectId: projectId
+            ) { [weak self] gateResult in
+                guard let self else { return }
+                switch gateResult {
+                case .success(let gate):
+                    if gate.skip {
+                        self.skipKeys.insert(key)
+                        completion(.success(nil))
+                        return
+                    }
+                    if !gate.motif.isEmpty,
+                       !gate.variant.isEmpty,
+                       let exactVariantHit = self.library.first(where: { $0.motif == gate.motif && $0.variant == gate.variant }) {
+                        AmbientDiagnosticLogger.log(event: "ai_cache_hit", fields: [
+                            "stage": "fast_gate_library",
+                            "motif": exactVariantHit.blueprint.motif,
+                            "variant": exactVariantHit.variant,
+                            "currentMotif": currentMotif ?? ""
+                        ])
+                        completion(.success(exactVariantHit.blueprint))
+                        return
+                    }
+                    let gateVariants = gate.motif.isEmpty ? existingVariantsList : self.existingVariants(matching: gate.motif).map {
+                        $0.variant.isEmpty ? $0.motif : "\($0.motif)（\($0.variant)）"
+                    }
+                    self.queue.async { [weak self] in
+                        self?.performHedgedSculptRequest(
+                            text: effectiveInputText,
+                            cacheKey: key,
+                            existingVariants: gateVariants.isEmpty ? existingVariantsList : gateVariants,
+                            forceNewVariant: forceNewVariant,
+                            mode: mode,
+                            currentMotif: currentMotif,
+                            forcedMotif: gate.motif.isEmpty ? nil : gate.motif,
+                            forcedVariant: gate.variant.isEmpty ? nil : gate.variant,
+                            forcedInk: gate.accentInk.isEmpty ? nil : gate.accentInk,
+                            apiKey: apiKey,
+                            projectId: projectId,
+                            primaryModel: model,
+                            completion: completion
+                        )
+                    }
+                case .failure(let gateErr):
+                    AmbientDiagnosticLogger.log(event: "fast_gate_fallback", fields: [
+                        "error": gateErr.localizedDescription,
+                        "currentMotif": currentMotif ?? ""
+                    ])
+                    self.queue.async { [weak self] in
+                        self?.performHedgedSculptRequest(
+                            text: effectiveInputText,
+                            cacheKey: key,
+                            existingVariants: existingVariantsList,
+                            forceNewVariant: forceNewVariant,
+                            mode: mode,
+                            currentMotif: currentMotif,
+                            forcedMotif: nil,
+                            forcedVariant: nil,
+                            forcedInk: nil,
+                            apiKey: apiKey,
+                            projectId: projectId,
+                            primaryModel: model,
+                            completion: completion
+                        )
+                    }
+                }
+            }
+            return
+        }
+
         queue.async { [weak self] in
-            self?.performRemoteRequest(
+            self?.performHedgedSculptRequest(
                 text: effectiveInputText,
                 cacheKey: key,
                 existingVariants: existingVariantsList,
                 forceNewVariant: forceNewVariant,
                 mode: mode,
                 currentMotif: currentMotif,
+                forcedMotif: nil,
+                forcedVariant: nil,
+                forcedInk: nil,
                 apiKey: apiKey,
                 projectId: projectId,
-                model: model,
+                primaryModel: model,
                 completion: completion
             )
         }
@@ -379,183 +486,222 @@ final class VertexModelerClient {
         return URL(string: "https://aiplatform.googleapis.com/v1/publishers/google/models/\(model):generateContent")
     }
 
-    private func performRemoteRequest(
+    private func performAmbientFastGate(
         text: String,
         cacheKey: String,
-        existingVariants: [String],
-        forceNewVariant: Bool,
-        mode: SculpturePromptMode,
         currentMotif: String?,
         apiKey: String,
         projectId: String,
-        model: String,
-        completion: @escaping (Result<SDFBlueprint?, Error>) -> Void
+        completion: @escaping (Result<FastGateDecision, Error>) -> Void
     ) {
-        guard let url = Self.buildEndpointURL(model: model, projectId: projectId) else {
+        let gateModel = Self.fastFallbackModel
+        guard let url = Self.buildEndpointURL(model: gateModel, projectId: projectId) else {
             completion(.failure(VertexModelerError.invalidResponse))
             return
         }
-
-        let variantDirective: String
-        if existingVariants.isEmpty && !forceNewVariant {
-            variantDirective = """
-            Set "variant" to a short Japanese nuance/pose/style label (2 to 8 characters, e.g. "丸まる", "湯気マグ", "飛行", "夜景") matching the context of the text.
-            """
-        } else {
-            let listText = existingVariants.isEmpty ? "(none yet)" : existingVariants.joined(separator: ", ")
-            variantDirective = """
-            The user ALREADY owns these variants in their collection: \(listText).
-            You MUST invent a NOTICEABLY DIFFERENT silhouette, pose, action, proportion, or subtype that captures the nuance of the new text (for example: curling vs jumping vs stretching, hot mug vs iced tall glass, side view vs soaring open-wing pose). Give it a distinct "variant" label (2 to 8 Japanese chars) that does not repeat the existing labels.
-            """
-        }
-
-        let taskLead: String
-        switch mode {
-        case .ambientScene:
-            let motifContext = currentMotif.map { "The creature is currently shaped like \"\($0)\"." } ?? ""
-            taskLead = """
-            You are the 3D silhouette sculptor for an ambient desktop glyph creature accompanying an author while they write.
-            The input below is either a short passage from their draft OR weighted keywords distilled from it (with sensory/repeated terms weighted higher).
-            \(motifContext)
-            Choose ONE concrete, memorable visual object, animal, plant, weather/scene element, or artifact that best symbolizes the mood or motif of this scene.
-            IMPORTANT: Return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true,"skipReason":"..."} if:
-            - the input is mostly conversational chatter/dialogue with no clear visual anchor,
-            - there is no strong concrete visual image yet, OR
-            - PRIORITY FOR CONTINUITY: the current motif ("\(currentMotif ?? "")") is still relevant to the chapter's main subject (even if a new secondary/background detail like a lighthouse or bird is briefly mentioned once) — keep the current motif with skipReason "現在のモチーフが章の主題に適合".
-            Only switch to a new motif when a DIFFERENT concrete subject clearly dominates the passage (higher weight / repeated focus) or the chapter/setting has clearly changed.
-            """
-        case .manualTest:
-            taskLead = """
-            You are the 3D silhouette sculptor for a poetic desktop glyph creature ("Design-Ah" minimalist dark sculpture covered in Japanese characters).
-            Analyze the user text below and extract ONE most distinctive, concrete visual object, animal, food, instrument, scene element, or landmark.
-            If the text is only conversational filler (e.g. "了解", "ありがとう", "おけ", "ok", "www", short greetings with no visual image), return {"motif":"","englishName":"none","variant":"","primitives":[],"skip":true}.
-            """
-        }
-
-        let prompt = """
-        \(taskLead)
-
-        \(variantDirective)
-
-        Design a bold, instantly recognizable 3D SDF sculpture centered near [0, 0, 0] inside [-1.0, 1.0]^3 using 5 to 15 primitives.
-        Silhouette readability guidelines:
-        - Prioritize unmistakable iconic physical anatomy over disembodied effects: do NOT model light beams, wind, or steam as thick horizontal arms sticking out of a tower/body (which makes landmarks look like people or scarecrows).
-        - For architectural landmarks like a lighthouse ("灯台"), emphasize the tapered cylindrical/conical tower shaft, gallery balcony ring, glass lantern room, and domed/conical roof cap (omit wide light beams or keep them razor-thin).
-        - For animals and everyday objects, exaggerate distinctive silhouette hooks (ears, tail, curved umbrella J-handle, mug handle, spout, brim, wings) so the outline reads instantly at small desktop scale.
-
-        Available primitive kinds and exact `size` semantics:
-        - "sphere": [radius]
-        - "ellipsoid": [rx, ry, rz]
-        - "box": [halfX, halfY, halfZ]
-        - "capsule": [radius, halfHeightY]
-        - "cylinder": [radius, halfHeightY]
-        - "torus": [majorRadius, minorRadius] (lies in XZ plane unless rotated)
-        - "cone": [bottomRadius, halfHeightY, topRadius]
-        Fields per primitive:
-        - kind: one of above
-        - op: "union" | "smoothUnion" | "subtract" | "smoothSubtract"
-        - smoothness: 0.02..0.18
-        - pos: [x, y, z]
-        - rot: [degX, degY, degZ] (optional)
-        - size: float array as specified above
-        - mirrorX: true for symmetric left/right ears, legs, wings, eyes, wheels, handles (use positive X when mirrorX=true)
-
-        Output ONLY valid, compact single-line JSON (no pretty-printing indentation or markdown) matching:
-        {
-          "motif": "日本語の基本名詞カテゴリ（2〜6文字。修飾語はvariantへ。例: 猫, コーヒー, 東京タワー, タイプライター）",
-          "variant": "姿勢・状態・文脈（2〜8文字、例: 丸まる, ジャンプ, ホット, アイス, 夜, レトロ）",
-          "englishName": "snake_case_english_name",
-          "accentInk": "cyan" | "yellow" | "pink" | "red" | "green" | "blue" | "purple" | "white",
-          "skip": false,
-          "skipReason": "skip=trueの時の短い理由（例: 会話のみ / 現在のモチーフと変化なし / 具象物なし）。skip=falseなら空文字",
-          "primitives": [ ... ]
-        }
-
-        User text:
-        \(text)
+        let motifNow = currentMotif ?? ""
+        let gatePrompt = """
+        Decide rapidly whether an ambient desktop glyph creature currently shaped like "\(motifNow)" should morph for this author's scene or stay unchanged.
+        Return {"s":true,"r":"reason"} if: (a) mostly dialogue/filler without concrete imagery, (b) no clear physical object/animal/landmark/element, OR (c) "\(motifNow)" already fits the chapter's main subject even if secondary background words appear once.
+        Otherwise pick ONE iconic concrete noun category ("m", 2-6 Japanese chars) and nuance ("v", 2-6 Japanese chars).
+        Output ONLY compact single-line JSON: {"s":bool,"r":"reason","m":"モチーフ","v":"ニュアンス","c":"cyan|yellow|pink|red|green|blue|purple|white"}
+        Input: \(text)
         """
-
-        var genConfig: [String: Any] = [
-            "temperature": forceNewVariant ? 0.55 : 0.42,
-            "maxOutputTokens": 8192,
-            "responseMimeType": "application/json",
-        ]
-        if model.hasPrefix("gemini-4") {
-            genConfig["thinkingConfig"] = [
-                "thinkingLevel": "low",
-            ]
-        }
-
         let body: [String: Any] = [
-            "contents": [
-                [
-                    "role": "user",
-                    "parts": [["text": prompt]],
-                ]
-            ],
-            "generationConfig": genConfig,
+            "contents": [["role": "user", "parts": [["text": gatePrompt]]]],
+            "generationConfig": [
+                "temperature": 0.25,
+                "maxOutputTokens": 256,
+                "responseMimeType": "application/json",
+            ]
         ]
-
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
             completion(.failure(VertexModelerError.invalidResponse))
             return
         }
-
-        var req = URLRequest(url: url, timeoutInterval: 45.0)
+        var req = URLRequest(url: url, timeoutInterval: 12.0)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
         req.httpBody = httpBody
 
         let startedAt = ProcessInfo.processInfo.systemUptime
-        URLSession.shared.dataTask(with: req) { [weak self] data, response, err in
+        urlSession.dataTask(with: req) { data, response, err in
             let latencyMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
             if let err {
-                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
-                    "error": err.localizedDescription,
-                    "latencyMs": latencyMs
-                ])
                 completion(.failure(err))
                 return
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard let data else {
-                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
-                    "error": "missing_data",
-                    "status": status,
-                    "latencyMs": latencyMs
-                ])
-                completion(.failure(VertexModelerError.invalidResponse))
-                return
-            }
-            guard (200..<300).contains(status) else {
-                let msg = String(data: data, encoding: .utf8) ?? ""
-                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
-                    "status": status,
-                    "error": String(msg.prefix(240)),
-                    "latencyMs": latencyMs
-                ])
-                completion(.failure(VertexModelerError.httpError(status, String(msg.prefix(240)))))
-                return
-            }
-            let meta = Self.extractResponseMeta(from: data)
-            if meta.finishReason == "MAX_TOKENS" {
-                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
-                    "error": "MAX_TOKENS",
-                    "finishReason": "MAX_TOKENS",
-                    "thoughtTokens": meta.thoughtTokens ?? -1,
-                    "outputTokens": meta.outputTokens ?? -1,
-                    "latencyMs": latencyMs
-                ])
-                completion(.failure(VertexModelerError.truncatedMaxTokens(thoughtTokens: meta.thoughtTokens, outputTokens: meta.outputTokens)))
+            guard let data, (200..<300).contains(status) else {
+                completion(.failure(VertexModelerError.httpError(status, "fast_gate")))
                 return
             }
             do {
                 let rawText = try Self.extractCandidateText(from: data)
-                var bp = try Self.parseBlueprintJSON(rawText)
-                if bp.skip == true {
-                    self?.skipKeys.insert(cacheKey)
+                let gate = try Self.parseFastGateJSON(rawText)
+                if gate.skip {
+                    let meta = Self.extractResponseMeta(from: data)
                     AmbientDiagnosticLogger.log(event: "ai_skip", fields: [
+                        "stage": "fast_gate",
+                        "model": gateModel,
+                        "skipReason": gate.skipReason,
+                        "currentMotif": motifNow,
+                        "thoughtTokens": meta.thoughtTokens ?? -1,
+                        "outputTokens": meta.outputTokens ?? -1,
+                        "latencyMs": latencyMs
+                    ])
+                }
+                completion(.success(gate))
+            } catch {
+                completion(.failure(error))
+            }
+        }.resume()
+    }
+
+    private func buildSculptPrompt(
+        text: String,
+        existingVariants: [String],
+        forceNewVariant: Bool,
+        mode: SculpturePromptMode,
+        currentMotif: String?,
+        forcedMotif: String?,
+        forcedVariant: String?,
+        forcedInk: String?
+    ) -> String {
+        let variantDirective: String
+        if existingVariants.isEmpty && !forceNewVariant {
+            variantDirective = "Set \"v\" to a short Japanese nuance/pose/style label (2 to 8 chars, e.g. \"丸まる\", \"夜景\")."
+        } else {
+            let listText = existingVariants.isEmpty ? "(none yet)" : existingVariants.joined(separator: ", ")
+            variantDirective = """
+            The user ALREADY owns these variants: \(listText).
+            Invent a NOTICEABLY DIFFERENT silhouette/pose/proportion and give it a distinct "v" label that does not repeat existing labels.
+            """
+        }
+
+        let targetDirective: String
+        if let forcedMotif, !forcedMotif.isEmpty {
+            let vHint = forcedVariant.map { " (nuance: \"\($0)\", accent: \"\(forcedInk ?? "cyan")\")" } ?? ""
+            targetDirective = "Sculpt the concrete motif \"\(forcedMotif)\"\(vHint) directly with \"s\":false."
+        } else {
+            switch mode {
+            case .ambientScene:
+                let motifContext = currentMotif.map { "Current shape: \"\($0)\"." } ?? ""
+                targetDirective = """
+                \(motifContext)
+                Choose ONE iconic visual motif symbolizing this scene, OR return {"s":true,"r":"reason","m":"","e":"none","v":"","p":[]} if pure dialogue/no visual anchor or if "\(currentMotif ?? "")" still fits the chapter's main subject.
+                """
+            case .manualTest:
+                targetDirective = """
+                Extract ONE concrete visual object/animal/landmark from the user text, or return {"s":true,"r":"filler","m":"","e":"none","v":"","p":[]} for pure conversational filler.
+                """
+            }
+        }
+
+        return """
+        3D SDF sculptor for a desktop glyph creature. \(targetDirective)
+        \(variantDirective)
+        Design 5 to 10 bold, instantly recognizable primitives centered near [0,0,0] inside [-1.0,1.0]^3.
+        Silhouette rules: prioritize unmistakable physical anatomy (ears, tail, curved handle, wheels, handlebars, lantern room + domed cap) over floating effects; never model light beams/steam/wind as thick side arms.
+        Compact primitive tuple format (13 elements each):
+        [kind, op, smoothness, x, y, z, rx, ry, rz, s0, s1, s2, mirrorX]
+        - kind: "sp"(sphere:[r,0,0]), "el"(ellipsoid:[rx,ry,rz]), "bx"(box:[hx,hy,hz]), "ca"(capsule:[r,hh,0]), "cy"(cylinder:[r,hh,0]), "to"(torus:[maj,min,0] in XZ), "co"(cone:[botR,hh,topR])
+        - op: "u"(union), "su"(smoothUnion), "sub"(subtract), "ss"(smoothSubtract); smoothness: 0.02..0.16; mirrorX: 1 for L/R symmetry (positive x) else 0.
+        Output ONLY compact single-line JSON (no whitespace/markdown):
+        {"m":"基本名詞2-6字","v":"状態2-8字","e":"snake_case","c":"cyan|yellow|pink|red|green|blue|purple|white","s":false,"r":"","p":[["cy","su",0.05,0,0,0,0,0,0,0.4,0.6,0,0]]}
+        Input: \(text)
+        """
+    }
+
+    private func makeSculptURLRequest(
+        targetModel: String,
+        projectId: String,
+        apiKey: String,
+        prompt: String,
+        forceNewVariant: Bool,
+        timeout: TimeInterval
+    ) -> URLRequest? {
+        guard let url = Self.buildEndpointURL(model: targetModel, projectId: projectId) else { return nil }
+        var genConfig: [String: Any] = [
+            "temperature": forceNewVariant ? 0.55 : 0.42,
+            "maxOutputTokens": targetModel.hasPrefix("gemini-4") ? 8192 : 2048,
+            "responseMimeType": "application/json",
+        ]
+        if targetModel.hasPrefix("gemini-4") {
+            genConfig["thinkingConfig"] = ["thinkingLevel": "low"]
+        }
+        let body: [String: Any] = [
+            "contents": [["role": "user", "parts": [["text": prompt]]]],
+            "generationConfig": genConfig,
+        ]
+        guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = httpBody
+        return req
+    }
+
+    private func performHedgedSculptRequest(
+        text: String,
+        cacheKey: String,
+        existingVariants: [String],
+        forceNewVariant: Bool,
+        mode: SculpturePromptMode,
+        currentMotif: String?,
+        forcedMotif: String?,
+        forcedVariant: String?,
+        forcedInk: String?,
+        apiKey: String,
+        projectId: String,
+        primaryModel: String,
+        completion: @escaping (Result<SDFBlueprint?, Error>) -> Void
+    ) {
+        let prompt = buildSculptPrompt(
+            text: text,
+            existingVariants: existingVariants,
+            forceNewVariant: forceNewVariant,
+            mode: mode,
+            currentMotif: currentMotif,
+            forcedMotif: forcedMotif,
+            forcedVariant: forcedVariant,
+            forcedInk: forcedInk
+        )
+        let primaryTimeout = Self.requestTimeout(for: mode)
+        guard let primaryReq = makeSculptURLRequest(
+            targetModel: primaryModel,
+            projectId: projectId,
+            apiKey: apiKey,
+            prompt: prompt,
+            forceNewVariant: forceNewVariant,
+            timeout: primaryTimeout
+        ) else {
+            completion(.failure(VertexModelerError.invalidResponse))
+            return
+        }
+
+        let backupModel = Self.fallbackFastModel(for: primaryModel)
+        let raceQueue = DispatchQueue(label: "org.glyphmatter.mascot.race")
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        var settled = false
+        var primaryTask: URLSessionDataTask?
+        var backupTask: URLSessionDataTask?
+        var hedgeTimer: DispatchWorkItem?
+        var backupStarted = (backupModel == nil)
+        var primaryDone = false
+        var backupDone = (backupModel == nil)
+
+        func finishSuccess(bp: SDFBlueprint?, winningModel: String, isHedgedFallback: Bool, meta: (finishReason: String?, thoughtTokens: Int?, outputTokens: Int?)) {
+            let latencyMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+            if var bp {
+                if bp.skip == true {
+                    skipKeys.insert(cacheKey)
+                    AmbientDiagnosticLogger.log(event: "ai_skip", fields: [
+                        "stage": "sculpt",
+                        "winningModel": winningModel,
+                        "hedgedFallback": isHedgedFallback,
                         "skipReason": bp.skipReason ?? "",
                         "currentMotif": currentMotif ?? "",
                         "thoughtTokens": meta.thoughtTokens ?? -1,
@@ -565,57 +711,153 @@ final class VertexModelerClient {
                     completion(.success(nil))
                     return
                 }
-                guard !bp.primitives.isEmpty else {
-                    AmbientDiagnosticLogger.log(event: "ai_error", fields: [
-                        "error": "empty_blueprint",
-                        "finishReason": meta.finishReason ?? "",
-                        "thoughtTokens": meta.thoughtTokens ?? -1,
-                        "outputTokens": meta.outputTokens ?? -1,
-                        "latencyMs": latencyMs
-                    ])
-                    completion(.failure(VertexModelerError.emptyBlueprint))
-                    return
+                let sameMotifCount = library.filter { $0.motif == bp.motif }.count
+                var resolvedVariant = (bp.variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if resolvedVariant.isEmpty && sameMotifCount > 0 {
+                    resolvedVariant = "案\(sameMotifCount + 1)"
                 }
-                var loggedVariant = (bp.variant ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if let self {
-                    let sameMotifCount = self.library.filter { $0.motif == bp.motif }.count
-                    var resolvedVariant = loggedVariant
-                    if resolvedVariant.isEmpty && sameMotifCount > 0 {
-                        resolvedVariant = "案\(sameMotifCount + 1)"
-                    }
-                    loggedVariant = resolvedVariant
-                    bp.variant = resolvedVariant.isEmpty ? nil : resolvedVariant
-                    let entry = SavedSculptureEntry(
-                        id: UUID().uuidString,
-                        motif: bp.motif,
-                        variant: resolvedVariant,
-                        sourceKey: forceNewVariant ? "\(cacheKey)#\(UUID().uuidString.prefix(6))" : cacheKey,
-                        createdAt: Date().timeIntervalSince1970,
-                        blueprint: bp
-                    )
-                    self.library.append(entry)
-                    self.saveLibrary()
-                }
+                bp.variant = resolvedVariant.isEmpty ? nil : resolvedVariant
+                let entry = SavedSculptureEntry(
+                    id: UUID().uuidString,
+                    motif: bp.motif,
+                    variant: resolvedVariant,
+                    sourceKey: forceNewVariant ? "\(cacheKey)#\(UUID().uuidString.prefix(6))" : cacheKey,
+                    createdAt: Date().timeIntervalSince1970,
+                    blueprint: bp
+                )
+                library.append(entry)
+                saveLibrary()
                 AmbientDiagnosticLogger.log(event: "ai_sculpted", fields: [
+                    "winningModel": winningModel,
+                    "hedgedFallback": isHedgedFallback,
                     "motif": bp.motif,
-                    "variant": loggedVariant,
+                    "variant": resolvedVariant,
                     "primitives": bp.primitives.count,
                     "thoughtTokens": meta.thoughtTokens ?? -1,
                     "outputTokens": meta.outputTokens ?? -1,
                     "latencyMs": latencyMs
                 ])
                 completion(.success(bp))
-            } catch {
-                AmbientDiagnosticLogger.log(event: "ai_error", fields: [
-                    "error": error.localizedDescription,
-                    "finishReason": meta.finishReason ?? "",
-                    "thoughtTokens": meta.thoughtTokens ?? -1,
-                    "outputTokens": meta.outputTokens ?? -1,
-                    "latencyMs": latencyMs
-                ])
-                completion(.failure(error))
+            } else {
+                completion(.success(nil))
             }
-        }.resume()
+        }
+
+        func evaluateResponse(data: Data?, response: URLResponse?, err: Error?) -> Result<(SDFBlueprint, (finishReason: String?, thoughtTokens: Int?, outputTokens: Int?)), Error> {
+            if let err { return .failure(err) }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let data else { return .failure(VertexModelerError.invalidResponse) }
+            guard (200..<300).contains(status) else {
+                let msg = String(data: data, encoding: .utf8) ?? ""
+                return .failure(VertexModelerError.httpError(status, String(msg.prefix(240))))
+            }
+            let meta = Self.extractResponseMeta(from: data)
+            if meta.finishReason == "MAX_TOKENS" {
+                return .failure(VertexModelerError.truncatedMaxTokens(thoughtTokens: meta.thoughtTokens, outputTokens: meta.outputTokens))
+            }
+            do {
+                let rawText = try Self.extractCandidateText(from: data)
+                let bp = try Self.parseBlueprintJSON(rawText)
+                if bp.skip != true && bp.primitives.isEmpty {
+                    return .failure(VertexModelerError.emptyBlueprint)
+                }
+                return .success((bp, meta))
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        func startBackupIfNeeded(trigger: String) {
+            guard !settled, !backupStarted, let bModel = backupModel else { return }
+            backupStarted = true
+            backupDone = false
+            guard let backupReq = makeSculptURLRequest(
+                targetModel: bModel,
+                projectId: projectId,
+                apiKey: apiKey,
+                prompt: prompt,
+                forceNewVariant: forceNewVariant,
+                timeout: 30.0
+            ) else {
+                backupDone = true
+                return
+            }
+            AmbientDiagnosticLogger.log(event: "ai_hedge_started", fields: [
+                "trigger": trigger,
+                "primaryModel": primaryModel,
+                "backupModel": bModel,
+                "currentMotif": currentMotif ?? ""
+            ])
+            let task = urlSession.dataTask(with: backupReq) { data, response, err in
+                let outcome = evaluateResponse(data: data, response: response, err: err)
+                raceQueue.async {
+                    guard !settled else { return }
+                    backupDone = true
+                    switch outcome {
+                    case .success(let (bp, meta)):
+                        settled = true
+                        hedgeTimer?.cancel()
+                        primaryTask?.cancel()
+                        finishSuccess(bp: bp, winningModel: bModel, isHedgedFallback: true, meta: meta)
+                    case .failure(let bErr):
+                        if primaryDone {
+                            settled = true
+                            let latencyMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+                            AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                                "error": bErr.localizedDescription,
+                                "model": bModel,
+                                "latencyMs": latencyMs
+                            ])
+                            completion(.failure(bErr))
+                        }
+                    }
+                }
+            }
+            backupTask = task
+            task.resume()
+        }
+
+        let pTask = urlSession.dataTask(with: primaryReq) { data, response, err in
+            let outcome = evaluateResponse(data: data, response: response, err: err)
+            raceQueue.async {
+                guard !settled else { return }
+                primaryDone = true
+                switch outcome {
+                case .success(let (bp, meta)):
+                    settled = true
+                    hedgeTimer?.cancel()
+                    backupTask?.cancel()
+                    finishSuccess(bp: bp, winningModel: primaryModel, isHedgedFallback: false, meta: meta)
+                case .failure(let pErr):
+                    if backupModel != nil && !backupStarted {
+                        hedgeTimer?.cancel()
+                        startBackupIfNeeded(trigger: "primary_early_error")
+                    } else if backupDone {
+                        settled = true
+                        let latencyMs = Int(((ProcessInfo.processInfo.systemUptime - startedAt) * 1000).rounded())
+                        AmbientDiagnosticLogger.log(event: "ai_error", fields: [
+                            "error": pErr.localizedDescription,
+                            "model": primaryModel,
+                            "latencyMs": latencyMs
+                        ])
+                        completion(.failure(pErr))
+                    }
+                }
+            }
+        }
+
+        raceQueue.sync {
+            primaryTask = pTask
+            if backupModel != nil {
+                let delay = (mode == .ambientScene) ? Self.ambientHedgeDelaySeconds : Self.manualHedgeDelaySeconds
+                let work = DispatchWorkItem {
+                    startBackupIfNeeded(trigger: "hedge_timer_\(Int(delay))s")
+                }
+                hedgeTimer = work
+                raceQueue.asyncAfter(deadline: .now() + delay, execute: work)
+            }
+        }
+        pTask.resume()
     }
 
     static func extractResponseMeta(from responseData: Data) -> (finishReason: String?, thoughtTokens: Int?, outputTokens: Int?) {
@@ -646,7 +888,7 @@ final class VertexModelerClient {
         return joined
     }
 
-    static func parseBlueprintJSON(_ raw: String) throws -> SDFBlueprint {
+    private static func stripJSONWrapper(_ raw: String) -> String {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.hasPrefix("```") {
             let lines = cleaned.components(separatedBy: .newlines)
@@ -656,9 +898,107 @@ final class VertexModelerClient {
         if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}"), start <= end {
             cleaned = String(cleaned[start...end])
         }
+        return cleaned
+    }
+
+    static func parseFastGateJSON(_ raw: String) throws -> FastGateDecision {
+        let cleaned = stripJSONWrapper(raw)
+        guard let data = cleaned.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw VertexModelerError.invalidResponse
+        }
+        let skip = (dict["s"] as? Bool) ?? (dict["skip"] as? Bool) ?? false
+        let skipReason = (dict["r"] as? String) ?? (dict["skipReason"] as? String) ?? (dict["reason"] as? String) ?? ""
+        let motif = (dict["m"] as? String) ?? (dict["motif"] as? String) ?? ""
+        let variant = (dict["v"] as? String) ?? (dict["variant"] as? String) ?? ""
+        let ink = (dict["c"] as? String) ?? (dict["accentInk"] as? String) ?? (dict["ink"] as? String) ?? "cyan"
+        return FastGateDecision(skip: skip, skipReason: skipReason, motif: motif, variant: variant, accentInk: ink)
+    }
+
+    static func parseBlueprintJSON(_ raw: String) throws -> SDFBlueprint {
+        let cleaned = stripJSONWrapper(raw)
         guard let data = cleaned.data(using: .utf8) else {
             throw VertexModelerError.invalidResponse
         }
-        return try JSONDecoder().decode(SDFBlueprint.self, from: data)
+        if let decoded = try? JSONDecoder().decode(SDFBlueprint.self, from: data) {
+            return decoded
+        }
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw VertexModelerError.invalidResponse
+        }
+
+        let kindMap: [String: String] = [
+            "sp": "sphere", "sphere": "sphere",
+            "el": "ellipsoid", "ellipsoid": "ellipsoid",
+            "bx": "box", "box": "box",
+            "ca": "capsule", "capsule": "capsule",
+            "cy": "cylinder", "cylinder": "cylinder",
+            "to": "torus", "torus": "torus",
+            "co": "cone", "cone": "cone"
+        ]
+        let opMap: [String: String] = [
+            "u": "union", "union": "union",
+            "su": "smoothUnion", "smoothunion": "smoothUnion",
+            "sub": "subtract", "subtract": "subtract",
+            "ss": "smoothSubtract", "smoothsubtract": "smoothSubtract"
+        ]
+
+        func num(_ arr: [Any], _ idx: Int, _ def: Float = 0) -> Float {
+            guard idx >= 0, idx < arr.count else { return def }
+            if let v = arr[idx] as? NSNumber { return v.floatValue }
+            if let d = arr[idx] as? Double { return Float(d) }
+            if let i = arr[idx] as? Int { return Float(i) }
+            return def
+        }
+
+        let motif = (dict["m"] as? String) ?? (dict["motif"] as? String) ?? ""
+        let variant = (dict["v"] as? String) ?? (dict["variant"] as? String)
+        let english = (dict["e"] as? String) ?? (dict["englishName"] as? String) ?? "sculpture"
+        let ink = (dict["c"] as? String) ?? (dict["accentInk"] as? String) ?? "cyan"
+        let skip = (dict["s"] as? Bool) ?? (dict["skip"] as? Bool) ?? false
+        let skipReason = (dict["r"] as? String) ?? (dict["skipReason"] as? String)
+
+        let rawTuples = (dict["p"] as? [[Any]]) ?? []
+        var primitives: [SDFPrimitive] = []
+        primitives.reserveCapacity(rawTuples.count)
+
+        for arr in rawTuples {
+            guard arr.count >= 10 else { continue }
+            let kRaw = (arr[0] as? String)?.lowercased() ?? "sp"
+            let oRaw = (arr[1] as? String)?.lowercased() ?? "su"
+            let kind = kindMap[kRaw] ?? kRaw
+            let op = opMap[oRaw] ?? oRaw
+            let smooth = num(arr, 2, 0.06)
+            let pos: [Float] = [num(arr, 3), num(arr, 4), num(arr, 5)]
+            let rx = num(arr, 6), ry = num(arr, 7), rz = num(arr, 8)
+            let rot: [Float]? = (abs(rx) > 0.01 || abs(ry) > 0.01 || abs(rz) > 0.01) ? [rx, ry, rz] : nil
+            let s0 = num(arr, 9, 0.3), s1 = num(arr, 10, 0.3), s2 = num(arr, 11, 0.3)
+            let size: [Float]
+            switch kind {
+            case "sphere": size = [s0]
+            case "capsule", "cylinder", "torus": size = [s0, s1]
+            default: size = [s0, s1, s2]
+            }
+            let mirrorX = num(arr, 12, 0) != 0
+            primitives.append(SDFPrimitive(
+                kind: kind,
+                op: op,
+                smoothness: smooth,
+                pos: pos,
+                rot: rot,
+                size: size,
+                mirrorX: mirrorX
+            ))
+        }
+
+        return SDFBlueprint(
+            motif: motif,
+            englishName: english,
+            variant: variant,
+            accentInk: ink,
+            primitives: primitives,
+            skip: skip,
+            skipReason: skipReason
+        )
     }
 }

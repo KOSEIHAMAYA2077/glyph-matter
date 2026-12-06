@@ -508,8 +508,8 @@ final class AmbientSceneCooldownQueue {
         }
     }
 
-    func dequeueIfReady(cooldownRemaining: TimeInterval) -> String? {
-        guard cooldownRemaining <= 0, let scene = pendingScene else { return nil }
+    func dequeueIfReady(cooldownRemaining: TimeInterval, isInFlight: Bool = false) -> String? {
+        guard !isInFlight, cooldownRemaining <= 0, let scene = pendingScene else { return nil }
         pendingScene = nil
         return scene
     }

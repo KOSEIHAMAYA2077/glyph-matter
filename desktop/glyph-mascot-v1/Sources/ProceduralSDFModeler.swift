@@ -58,90 +58,159 @@ enum ProceduralSDFModeler {
     static let targetMaxRadius: Float = 1.32
     static let sampleTargetCount = 1400
 
-    // MARK: - SDF Math
+    // MARK: - Compiled SDF Primitives
 
-    private static func rotateInverseEuler(_ p: SIMD3<Float>, deg: [Float]?) -> SIMD3<Float> {
-        guard let deg, !deg.isEmpty else { return p }
-        let rx = -(deg.count > 0 ? deg[0] : 0) * .pi / 180
-        let ry = -(deg.count > 1 ? deg[1] : 0) * .pi / 180
-        let rz = -(deg.count > 2 ? deg[2] : 0) * .pi / 180
-        var v = p
-        if rz != 0 {
-            let c = cos(rz), s = sin(rz)
-            v = SIMD3<Float>(c * v.x - s * v.y, s * v.x + c * v.y, v.z)
-        }
-        if ry != 0 {
-            let c = cos(ry), s = sin(ry)
-            v = SIMD3<Float>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z)
-        }
-        if rx != 0 {
-            let c = cos(rx), s = sin(rx)
-            v = SIMD3<Float>(v.x, c * v.y - s * v.z, s * v.y + c * v.z)
-        }
-        return v
+    private enum CompiledPrimitiveKind: UInt8 {
+        case sphere, ellipsoid, box, capsule, cylinder, torus, cone
     }
+
+    private enum CompiledCSGOp: UInt8 {
+        case union, smoothUnion, subtract, smoothSubtract
+    }
+
+    private struct CompiledPrimitive {
+        let kind: CompiledPrimitiveKind
+        let op: CompiledCSGOp
+        let smoothness: Float
+        let pos: SIMD3<Float>
+        let invRot: simd_float3x3
+        let hasRot: Bool
+        let size: SIMD3<Float>
+        let coneTopR: Float
+        let mirrorX: Bool
+    }
+
+    private static func compile(_ blueprint: SDFBlueprint) -> [CompiledPrimitive] {
+        blueprint.primitives.map { prim in
+            let kind: CompiledPrimitiveKind
+            switch prim.kind.lowercased() {
+            case "ellipsoid", "el": kind = .ellipsoid
+            case "box", "bx": kind = .box
+            case "capsule", "ca": kind = .capsule
+            case "cylinder", "cy": kind = .cylinder
+            case "torus", "to": kind = .torus
+            case "cone", "co": kind = .cone
+            default: kind = .sphere
+            }
+
+            let op: CompiledCSGOp
+            switch (prim.op ?? "smoothUnion").lowercased() {
+            case "union", "u": op = .union
+            case "subtract", "sub": op = .subtract
+            case "smoothsubtract", "ss": op = .smoothSubtract
+            default: op = .smoothUnion
+            }
+
+            let smoothness = max(0, min(0.6, prim.smoothness ?? 0.08))
+            let pos = SIMD3<Float>(
+                safeFloat(prim.pos, 0, default: 0),
+                safeFloat(prim.pos, 1, default: 0),
+                safeFloat(prim.pos, 2, default: 0)
+            )
+
+            var invRot = matrix_identity_float3x3
+            var hasRot = false
+            if let deg = prim.rot, !deg.isEmpty {
+                let rx = -(deg.count > 0 ? deg[0] : 0) * .pi / 180
+                let ry = -(deg.count > 1 ? deg[1] : 0) * .pi / 180
+                let rz = -(deg.count > 2 ? deg[2] : 0) * .pi / 180
+                if rx != 0 || ry != 0 || rz != 0 {
+                    hasRot = true
+                    var mat = matrix_identity_float3x3
+                    if rz != 0 {
+                        let c = cos(rz), s = sin(rz)
+                        mat = simd_float3x3(columns: ([c, s, 0], [-s, c, 0], [0, 0, 1])) * mat
+                    }
+                    if ry != 0 {
+                        let c = cos(ry), s = sin(ry)
+                        mat = simd_float3x3(columns: ([c, 0, -s], [0, 1, 0], [s, 0, c])) * mat
+                    }
+                    if rx != 0 {
+                        let c = cos(rx), s = sin(rx)
+                        mat = simd_float3x3(columns: ([1, 0, 0], [0, c, s], [0, -s, c])) * mat
+                    }
+                    invRot = mat
+                }
+            }
+
+            let s0 = max(0.02, abs(safeFloat(prim.size, 0, default: 0.3)))
+            let s1 = max(0.02, abs(safeFloat(prim.size, 1, default: s0)))
+            let s2 = max(0.02, abs(safeFloat(prim.size, 2, default: s1)))
+            let coneTopR = prim.size.count >= 3 ? max(0.015, abs(prim.size[2])) : 0.02
+
+            return CompiledPrimitive(
+                kind: kind,
+                op: op,
+                smoothness: smoothness,
+                pos: pos,
+                invRot: invRot,
+                hasRot: hasRot,
+                size: SIMD3<Float>(s0, s1, s2),
+                coneTopR: coneTopR,
+                mirrorX: prim.mirrorX == true
+            )
+        }
+    }
+
+    // MARK: - SDF Math
 
     private static func safeFloat(_ arr: [Float], _ idx: Int, default def: Float) -> Float {
         guard idx >= 0, idx < arr.count, arr[idx].isFinite else { return def }
         return arr[idx]
     }
 
-    private static func evalPrimitive(_ prim: SDFPrimitive, at worldPoint: SIMD3<Float>) -> Float {
-        let px = safeFloat(prim.pos, 0, default: 0)
-        let py = safeFloat(prim.pos, 1, default: 0)
-        let pz = safeFloat(prim.pos, 2, default: 0)
+    @inline(__always)
+    private static func evalCompiled(_ prim: CompiledPrimitive, at worldPoint: SIMD3<Float>) -> Float {
         var p = worldPoint
-        if prim.mirrorX == true {
+        if prim.mirrorX {
             p.x = abs(p.x)
         }
-        p -= SIMD3<Float>(px, py, pz)
-        p = rotateInverseEuler(p, deg: prim.rot)
+        p -= prim.pos
+        if prim.hasRot {
+            p = prim.invRot * p
+        }
 
-        let s0 = max(0.02, abs(safeFloat(prim.size, 0, default: 0.3)))
-        let s1 = max(0.02, abs(safeFloat(prim.size, 1, default: s0)))
-        let s2 = max(0.02, abs(safeFloat(prim.size, 2, default: s1)))
+        let s0 = prim.size.x
+        let s1 = prim.size.y
+        let s2 = prim.size.z
 
-        switch prim.kind.lowercased() {
-        case "sphere":
+        switch prim.kind {
+        case .sphere:
             return simd_length(p) - s0
 
-        case "ellipsoid":
-            let r = SIMD3<Float>(s0, s1, s2)
+        case .ellipsoid:
+            let r = prim.size
             let k0 = simd_length(p / r)
             let k1 = simd_length(p / (r * r))
             if k1 < 1e-5 { return -min(s0, min(s1, s2)) }
             return k0 * (k0 - 1.0) / k1
 
-        case "box":
+        case .box:
             let bevel: Float = min(min(s0, s1), s2) * 0.14
             let b = SIMD3<Float>(max(0.01, s0 - bevel), max(0.01, s1 - bevel), max(0.01, s2 - bevel))
             let q = simd_abs(p) - b
             return simd_length(simd_max(q, .zero)) + min(max(q.x, max(q.y, q.z)), 0) - bevel
 
-        case "capsule":
-            // Vertical capsule from -halfH to +halfH along Y, radius s0
+        case .capsule:
             let halfH = s1
             let pyClamped = p.y - min(halfH, max(-halfH, p.y))
             return simd_length(SIMD3<Float>(p.x, pyClamped, p.z)) - s0
 
-        case "cylinder":
-            // Capped vertical cylinder: radius s0, halfHeight s1
+        case .cylinder:
             let dx = hypot(p.x, p.z) - s0
             let dy = abs(p.y) - s1
             let outside = hypot(max(dx, 0), max(dy, 0))
             let inside = min(max(dx, dy), 0)
             return outside + inside
 
-        case "torus":
-            // Major radius s0, minor tube radius s1 (around Y axis in XY plane -> wait: XZ ring!)
+        case .torus:
             let q = SIMD2<Float>(hypot(p.x, p.z) - s0, p.y)
             return simd_length(q) - s1
 
-        case "cone":
-            // Capped upright cone/frustum along Y: bottom radius s0, top radius s2 (or 0.02), halfHeight s1
+        case .cone:
             let h = s1
             let r1 = s0
-            let r2 = prim.size.count >= 3 ? max(0.015, abs(prim.size[2])) : 0.02
+            let r2 = prim.coneTopR
             let q = SIMD2<Float>(hypot(p.x, p.z), p.y)
             let k1 = SIMD2<Float>(r2, h)
             let k2 = SIMD2<Float>(r2 - r1, 2.0 * h)
@@ -151,71 +220,79 @@ enum ProceduralSDFModeler {
             let cb = q - k1 + k2 * t
             let s: Float = (cb.x < 0 && ca.y < 0) ? -1.0 : 1.0
             return s * sqrt(min(simd_dot(ca, ca), simd_dot(cb, cb)))
-
-        default:
-            return simd_length(p) - s0
         }
     }
 
+    @inline(__always)
     private static func smoothUnion(_ d1: Float, _ d2: Float, k: Float) -> Float {
         if k <= 1e-4 { return min(d1, d2) }
         let h = max(k - abs(d1 - d2), 0) / k
         return min(d1, d2) - h * h * k * 0.25
     }
 
+    @inline(__always)
     private static func smoothSubtract(_ dSub: Float, _ dBase: Float, k: Float) -> Float {
         if k <= 1e-4 { return max(-dSub, dBase) }
         let h = max(k - abs(-dSub - dBase), 0) / k
         return max(-dSub, dBase) + h * h * k * 0.25
     }
 
-    static func evaluateSDF(_ blueprint: SDFBlueprint, at p: SIMD3<Float>) -> Float {
-        guard !blueprint.primitives.isEmpty else { return 10.0 }
+    @inline(__always)
+    private static func evaluateCompiled(_ compiled: [CompiledPrimitive], at p: SIMD3<Float>) -> Float {
+        guard !compiled.isEmpty else { return 10.0 }
         var d: Float = 1e4
         var initialized = false
-        for prim in blueprint.primitives {
-            let pd = evalPrimitive(prim, at: p)
-            let op = (prim.op ?? "smoothUnion").lowercased()
-            let k = max(0, min(0.6, prim.smoothness ?? 0.08))
+        for prim in compiled {
+            let pd = evalCompiled(prim, at: p)
             if !initialized {
-                if op == "subtract" || op == "smoothsubtract" { continue }
+                if prim.op == .subtract || prim.op == .smoothSubtract { continue }
                 d = pd
                 initialized = true
                 continue
             }
-            switch op {
-            case "union":
+            switch prim.op {
+            case .union:
                 d = min(d, pd)
-            case "subtract":
+            case .subtract:
                 d = max(-pd, d)
-            case "smoothsubtract":
-                d = smoothSubtract(pd, d, k: max(0.02, k))
-            default:
-                d = smoothUnion(d, pd, k: k)
+            case .smoothSubtract:
+                d = smoothSubtract(pd, d, k: max(0.02, prim.smoothness))
+            case .smoothUnion:
+                d = smoothUnion(d, pd, k: prim.smoothness)
             }
         }
         return initialized ? d : 10.0
     }
 
-    private static func gradientNormal(_ blueprint: SDFBlueprint, at p: SIMD3<Float>, eps: Float = 0.015) -> SIMD3<Float> {
-        let dx = evaluateSDF(blueprint, at: p + SIMD3<Float>(eps, 0, 0)) - evaluateSDF(blueprint, at: p - SIMD3<Float>(eps, 0, 0))
-        let dy = evaluateSDF(blueprint, at: p + SIMD3<Float>(0, eps, 0)) - evaluateSDF(blueprint, at: p - SIMD3<Float>(0, eps, 0))
-        let dz = evaluateSDF(blueprint, at: p + SIMD3<Float>(0, 0, eps)) - evaluateSDF(blueprint, at: p - SIMD3<Float>(0, 0, eps))
+    @inline(__always)
+    private static func gradientNormalCompiled(_ compiled: [CompiledPrimitive], at p: SIMD3<Float>, eps: Float = 0.015) -> SIMD3<Float> {
+        let dx = evaluateCompiled(compiled, at: p + SIMD3<Float>(eps, 0, 0)) - evaluateCompiled(compiled, at: p - SIMD3<Float>(eps, 0, 0))
+        let dy = evaluateCompiled(compiled, at: p + SIMD3<Float>(0, eps, 0)) - evaluateCompiled(compiled, at: p - SIMD3<Float>(0, eps, 0))
+        let dz = evaluateCompiled(compiled, at: p + SIMD3<Float>(0, 0, eps)) - evaluateCompiled(compiled, at: p - SIMD3<Float>(0, 0, eps))
         let n = SIMD3<Float>(dx, dy, dz)
         let len = simd_length(n)
         return len > 1e-6 ? n / len : SIMD3<Float>(0, 1, 0)
     }
 
-    static func computeSDFOcclusion(_ blueprint: SDFBlueprint, at pos: SIMD3<Float>, normal: SIMD3<Float>) -> Float {
-        let steps: [Float] = [0.06, 0.14, 0.26, 0.42]
+    @inline(__always)
+    private static func computeSDFOcclusionCompiled(_ compiled: [CompiledPrimitive], at pos: SIMD3<Float>, normal: SIMD3<Float>) -> Float {
+        let steps: (Float, Float, Float, Float) = (0.06, 0.14, 0.26, 0.42)
         var occ: Float = 0.0
         var weight: Float = 1.0
-        for h in steps {
-            let d = evaluateSDF(blueprint, at: pos + normal * h)
+        for h in [steps.0, steps.1, steps.2, steps.3] {
+            let d = evaluateCompiled(compiled, at: pos + normal * h)
             occ += max(0.0, h - d) * weight
             weight *= 0.55
         }
         return max(0.22, min(1.0, 1.0 - occ * 2.1))
+    }
+
+    static func evaluateSDF(_ blueprint: SDFBlueprint, at p: SIMD3<Float>) -> Float {
+        evaluateCompiled(compile(blueprint), at: p)
+    }
+
+    static func computeSDFOcclusion(_ blueprint: SDFBlueprint, at pos: SIMD3<Float>, normal: SIMD3<Float>) -> Float {
+        computeSDFOcclusionCompiled(compile(blueprint), at: pos, normal: normal)
     }
 
     // MARK: - Naive Surface Nets Mesher
@@ -223,6 +300,7 @@ enum ProceduralSDFModeler {
     static func buildModel(from blueprint: SDFBlueprint) -> SculptedMeshModel? {
         guard blueprint.skip != true, !blueprint.primitives.isEmpty else { return nil }
 
+        let compiled = compile(blueprint)
         let n = gridResolution
         let strideGrid = n + 1
         let step = (2.0 * gridBound) / Float(n)
@@ -239,13 +317,18 @@ enum ProceduralSDFModeler {
         }
 
         var sdfValues = [Float](repeating: 0, count: strideGrid * strideGrid * strideGrid)
-        for z in 0...n {
-            let fz = origin.z + Float(z) * step
-            for y in 0...n {
-                let fy = origin.y + Float(y) * step
-                for x in 0...n {
-                    let fx = origin.x + Float(x) * step
-                    sdfValues[cornerIdx(x, y, z)] = evaluateSDF(blueprint, at: SIMD3<Float>(fx, fy, fz))
+        sdfValues.withUnsafeMutableBufferPointer { buf in
+            guard let baseAddr = buf.baseAddress else { return }
+            DispatchQueue.concurrentPerform(iterations: strideGrid) { z in
+                let fz = origin.z + Float(z) * step
+                let zOffset = z * strideGrid * strideGrid
+                for y in 0...n {
+                    let fy = origin.y + Float(y) * step
+                    let rowOffset = zOffset + y * strideGrid
+                    for x in 0...n {
+                        let fx = origin.x + Float(x) * step
+                        baseAddr[rowOffset + x] = evaluateCompiled(compiled, at: SIMD3<Float>(fx, fy, fz))
+                    }
                 }
             }
         }
@@ -262,8 +345,7 @@ enum ProceduralSDFModeler {
 
         var cellVertexMap = [Int](repeating: -1, count: n * n * n)
         var meshPositions: [SIMD3<Float>] = []
-        var meshNormals: [SIMD3<Float>] = []
-        var meshAO: [Float] = []
+        meshPositions.reserveCapacity(n * n * 4)
 
         for z in 0..<n {
             for y in 0..<n {
@@ -297,12 +379,29 @@ enum ProceduralSDFModeler {
                     }
                     guard crossings > 0 else { continue }
                     let pos = sum / Float(crossings)
-                    let norm = gradientNormal(blueprint, at: pos)
-                    let ao = computeSDFOcclusion(blueprint, at: pos, normal: norm)
                     cellVertexMap[cellIdx(x, y, z)] = meshPositions.count
                     meshPositions.append(pos)
-                    meshNormals.append(norm)
-                    meshAO.append(ao)
+                }
+            }
+        }
+
+        var meshNormals = [SIMD3<Float>](repeating: SIMD3<Float>(0, 1, 0), count: meshPositions.count)
+        var meshAO = [Float](repeating: 1.0, count: meshPositions.count)
+        let vertCount = meshPositions.count
+        if vertCount > 0 {
+            meshPositions.withUnsafeBufferPointer { posBuf in
+                meshNormals.withUnsafeMutableBufferPointer { nrmBuf in
+                    meshAO.withUnsafeMutableBufferPointer { aoBuf in
+                        guard let pBase = posBuf.baseAddress,
+                              let nBase = nrmBuf.baseAddress,
+                              let aBase = aoBuf.baseAddress else { return }
+                        DispatchQueue.concurrentPerform(iterations: vertCount) { idx in
+                            let pos = pBase[idx]
+                            let norm = gradientNormalCompiled(compiled, at: pos)
+                            nBase[idx] = norm
+                            aBase[idx] = computeSDFOcclusionCompiled(compiled, at: pos, normal: norm)
+                        }
+                    }
                 }
             }
         }

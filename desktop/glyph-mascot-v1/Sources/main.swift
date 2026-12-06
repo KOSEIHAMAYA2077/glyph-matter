@@ -125,6 +125,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     var sessionTrail: [String] = ["クラゲ"]
     var sceneBuffer = SceneWritingBuffer()
     var cooldownQueue = AmbientSceneCooldownQueue()
+    var isAmbientRequestInFlight: Bool = false
     var sceneIdleTimer: Timer?
     var privacyKeywordsOnly: Bool = {
         if UserDefaults.standard.object(forKey: "mascotPrivacyKeywordsOnly") != nil {
@@ -970,7 +971,10 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func checkAmbientIdleFlush() {
         guard watchEnabled || enterSyncEnabled else { return }
         if vertexClient.isEnabled && vertexClient.isConfigured,
-           let deferred = cooldownQueue.dequeueIfReady(cooldownRemaining: vertexClient.remainingAutoCooldown()) {
+           let deferred = cooldownQueue.dequeueIfReady(
+               cooldownRemaining: vertexClient.remainingAutoCooldown(),
+               isInFlight: isAmbientRequestInFlight
+           ) {
             distillAmbientScene(deferred)
             return
         }
@@ -981,6 +985,14 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
 
     private func distillAmbientScene(_ sceneText: String) {
         if vertexClient.isEnabled && vertexClient.isConfigured {
+            if isAmbientRequestInFlight {
+                cooldownQueue.enqueue(sceneText)
+                AmbientDiagnosticLogger.log(event: "scene_deferred_inflight", fields: [
+                    "charCount": sceneText.count,
+                    "currentMotif": renderer.currentMotifLabel
+                ])
+                return
+            }
             let remaining = vertexClient.remainingAutoCooldown()
             if remaining > 0 {
                 cooldownQueue.enqueue(sceneText)
@@ -999,6 +1011,7 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
             "privacyKeywordsOnly": privacyKeywordsOnly
         ])
         if vertexClient.isEnabled && vertexClient.isConfigured {
+            isAmbientRequestInFlight = true
             vertexClient.requestBlueprint(
                 for: sceneText,
                 bypassCooldown: false,
@@ -1013,8 +1026,15 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
                         self.sculptBlueprintInBackground(
                             blueprint,
                             statusTag: nil,
-                            morphDuration: MascotRenderer.ambientMorphDuration
+                            morphDuration: MascotRenderer.ambientMorphDuration,
+                            onFinished: { [weak self] in
+                                self?.isAmbientRequestInFlight = false
+                            }
                         )
+                    } else {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.isAmbientRequestInFlight = false
+                        }
                     }
                 }
             )
@@ -1033,19 +1053,26 @@ final class MascotAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDeleg
     private func sculptBlueprintInBackground(
         _ blueprint: SDFBlueprint,
         statusTag: String?,
-        morphDuration: Float = MascotRenderer.manualMorphDuration
+        morphDuration: Float = MascotRenderer.manualMorphDuration,
+        onFinished: (() -> Void)? = nil
     ) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let model = ProceduralSDFModeler.buildModel(from: blueprint) else { return }
+            let model = ProceduralSDFModeler.buildModel(from: blueprint)
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.renderer.applyCustomModel(model, morphDuration: morphDuration)
-                self.recordTrail(model.displayTitle)
-                if let statusTag {
-                    self.soundEngine.playTransform()
-                    self.flashStatus("\(statusTag): \(model.displayTitle)")
+                guard let self else {
+                    onFinished?()
+                    return
                 }
-                self.refreshStatusMenu()
+                if let model {
+                    self.renderer.applyCustomModel(model, morphDuration: morphDuration)
+                    self.recordTrail(model.displayTitle)
+                    if let statusTag {
+                        self.soundEngine.playTransform()
+                        self.flashStatus("\(statusTag): \(model.displayTitle)")
+                    }
+                    self.refreshStatusMenu()
+                }
+                onFinished?()
             }
         }
     }

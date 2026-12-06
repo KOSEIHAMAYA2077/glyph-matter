@@ -64,6 +64,19 @@
   - `defaultWatchFileURL()` を起動場所によらず一貫して `~/Library/Application Support/org.glyphmatter.mascot.v1/scratchpad.md` へ統一（`--watch-file` 引数とメニュー「監視する執筆ファイルを選ぶ…」による明示指定は引き続き優先）。
   - メニュー上部に現在の監視先パス（`監視先: ...`）を表示し、どこを見張っているか一目で確認可能に。
 
+## 9. Ambient 120秒タイムアウト・単一フライト直列化・3D生成フル最適化パック (現在)
+- 第八章テストで確認された Vertex AI 側のレイテンシ振れ幅（13〜81秒）による打ち切りと並行送信競合を根本から解消するため、ネットワーク制御・プロンプト/データ形式・ローカル並列計算までを一括最適化。
+- **Ambient 120秒タイムアウト & 厳格な単一フライト直列化 (`VertexModelerClient.swift`, `AmbientWatcher.swift`, `main.swift`)**:
+  - `URLSessionConfiguration.default` の `timeoutIntervalForRequest = 130` / `timeoutIntervalForResource = 150` を持つ専用 `URLSession` で `ambientScene` を 120 秒（`manualTest` 60 秒）まで待機可能に。
+  - `isAmbientRequestInFlight`＋`AmbientSceneCooldownQueue.dequeueIfReady(cooldownRemaining:isInFlight:)` により、1本目の造形反映（`currentMotif` 更新）または `skip` / エラー完了まで 2本目を保留して直列化。
+- **2段階 Skip ゲート＋22秒ヘッジ付き高速フォールバック (`VertexModelerClient.swift`)**:
+  - Stage 1 (`performAmbientFastGate`)：執筆連動時はまず軽量高速な `gemini-3.8-flash`（最大 256 トークン / 12 秒）で「会話のみ／主題継続で `skip` すべきか／何へ変えるか」を約 1〜2 秒で判定し、不要な 3D 造形待ちを回避。
+  - Stage 2 (`performHedgedSculptRequest`)：造形が必要な場合のみ起動し、思考モデル（`gemini-4-*`）が 22 秒（手動 18 秒）応答しないか早期失敗した時点で `gemini-3.8-flash` をヘッジ並列実行して先着採用。
+- **超圧縮 13要素 SDF タプル JSON 形式 (`VertexModelerClient.swift`)**:
+  - プリミティブを `["to","u",0.04,x,y,z,rx,ry,rz,s0,s1,s2,mx]` の 13 要素配列＋ 5〜10 個上限へ圧縮（既存の長形式図鑑データとの後方互換を維持）、出力トークン数を約 65〜70% 削減。
+- **プリミティブ事前コンパイル & 全コア並列 SDF メッシャー (`ProceduralSDFModeler.swift`)**:
+  - `compile(_:)` で文字列分岐・逆回転行列計算をメッシュ化前の 1 回に集約し、`DispatchQueue.concurrentPerform` で `41^3` グリッド評価と頂点法線・4点 SDF AO 焼き込みを全 CPU コアへ並列化。
+
 ---
 
 ## 今後の予定（次期マイルストーン）
